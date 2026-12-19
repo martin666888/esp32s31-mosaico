@@ -1,0 +1,161 @@
+diff --git a/drivers/spi/spi-esp32s31.c b/drivers/spi/spi-esp32s31.c
+index 68ca1b96e58fceb89c269050b36d19b9ae92d30e..521c26852877c7c159e131e7723c342db0dc4e33 100644
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -13,7 +13,7 @@
+  * CORE 工作时钟 -> 解除复位 -> CMD 只读检查。
+  * 阶段二追加：Mode 0、目标 SCK 1 MHz、单线 MSB first，装入 0x96，
+  * UPDATE -> USR -> 有超时地等待结束，并核对完成/FIFO 错误状态。
+- * 阶段三：在 transfer_one 中发送上层传入的字节，probe 只初始化和注册。
++ * 阶段三：在 transfer_one 中发送上层传入的数据，probe 只初始化和注册。
+  * SCK/MOSI 由板级 pinctrl 路由，GPIO CS 交由 SPI 核心管理。
+  * 控制器完成标志不能代替引脚波形、从设备接收和屏幕功能验证。
+  */
+@@ -40,6 +40,7 @@
+  * 阶段一：复位消费者接口；最终位操作由 reset provider 完成。
+  */
+ #include <linux/reset.h>
++#include <linux/sched.h>
+ /*
+  * 阶段一：devm_kzalloc 的内存申请接口，给私有数据分配并清零存储。
+  */
+@@ -105,6 +106,7 @@
+ #define ESP32S31_SPI_MS_DLEN_REG     0x1c
+ #define ESP32S31_SPI_MS_DATA_BITLEN  GENMASK(17, 0)
+ #define ESP32S31_SPI_W0_REG          0x98
++#define ESP32S31_SPI_PIO_BYTES        64U
+ #define ESP32S31_SPI_BUF_AFIFO_RST   BIT(30)
+ 
+ /*
+@@ -273,8 +275,10 @@ static void esp32s31_spi_config_tx_format(struct esp32s31_spi *es)
+ 	writel(val, es->base + ESP32S31_SPI_USER_REG);
+ }
+ 
+-static void esp32s31_spi_prepare_byte(struct esp32s31_spi *es, u8 data)
++static void esp32s31_spi_fill_pio(struct esp32s31_spi *es,
++				 const u8 *data, unsigned int len)
+ {
++	unsigned int offset, byte;
+ 	u32 val;
+ 
+ 	/* 装入新数据前，先复位 CPU 发送 FIFO。 */
+@@ -284,14 +288,19 @@ static void esp32s31_spi_prepare_byte(struct esp32s31_spi *es, u8 data)
+ 	writel(val & ~ESP32S31_SPI_BUF_AFIFO_RST,
+ 	       es->base + ESP32S31_SPI_DMA_CONF);
+ 
+-	/* 本次发送一个字节，即 8 bit，长度字段填写 7。 */
++	/* 硬件发送位数等于长度字段加一。 */
+ 	val = readl(es->base + ESP32S31_SPI_MS_DLEN_REG);
+ 	val &= ~ESP32S31_SPI_MS_DATA_BITLEN;
+-	val |= FIELD_PREP(ESP32S31_SPI_MS_DATA_BITLEN, 8 - 1);
++	val |= FIELD_PREP(ESP32S31_SPI_MS_DATA_BITLEN, len * 8 - 1);
+ 	writel(val, es->base + ESP32S31_SPI_MS_DLEN_REG);
+ 
+-	/* 把待发送字节放入 W0 的低 8 位。 */
+-	writel((u32)data, es->base + ESP32S31_SPI_W0_REG);
++	/* W0..W15 低字节先取；只读取本块实际包含的字节。 */
++	for (offset = 0; offset < len; offset += sizeof(u32)) {
++		val = 0;
++		for (byte = 0; byte < sizeof(u32) && offset + byte < len; byte++)
++			val |= (u32)data[offset + byte] << (8 * byte);
++		writel(val, es->base + ESP32S31_SPI_W0_REG + offset);
++	}
+ }
+ 
+ /*
+@@ -391,11 +400,6 @@ static void esp32s31_spi_config_gpio_cs(struct esp32s31_spi *es)
+ 	writel(val, es->base + ESP32S31_SPI_MISC_REG);
+ }
+ 
+-static size_t esp32s31_spi_max_size(struct spi_device *spi)
+-{
+-	return 1;
+-}
+-
+ static int esp32s31_spi_setup(struct spi_device *spi)
+ {
+ 	if (spi->mode & ~SPI_NO_RX)
+@@ -417,14 +421,10 @@ static int esp32s31_spi_prepare_message(struct spi_controller *ctlr,
+ 
+ 	if (es->faulted)
+ 		return -EIO;
+-	if (message->frame_length != 1)
+-		return -EMSGSIZE;
+ 
+ 	/* 阶段三：在片选有效前拒绝未实现的传输类型。 */
+ 	list_for_each_entry(transfer, &message->transfers, transfer_list) {
+-		if (transfer->len != 1)
+-			return -EMSGSIZE;
+-		if (!transfer->tx_buf || transfer->rx_buf ||
++		if (!transfer->len || !transfer->tx_buf || transfer->rx_buf ||
+ 		    transfer->bits_per_word != 8 ||
+ 		    transfer->speed_hz != ESP32S31_SPI_TEST_SPEED_HZ ||
+ 		    transfer->tx_nbits != SPI_NBITS_SINGLE)
+@@ -440,13 +440,13 @@ static int esp32s31_spi_transfer_one(struct spi_controller *ctlr,
+ {
+ 	struct esp32s31_spi *es = spi_controller_get_devdata(ctlr);
+ 	const u8 *tx = transfer->tx_buf;
++	unsigned int remaining = transfer->len;
+ 	int ret;
+ 
+ 	if (es->faulted)
+ 		return -EIO;
+-	if (transfer->len != 1)
+-		return -EMSGSIZE;
+-	if (!tx || transfer->rx_buf || transfer->bits_per_word != 8 ||
++	if (!remaining || !tx || transfer->rx_buf ||
++	    transfer->bits_per_word != 8 ||
+ 	    transfer->speed_hz != ESP32S31_SPI_TEST_SPEED_HZ ||
+ 	    transfer->tx_nbits != SPI_NBITS_SINGLE)
+ 		return -EINVAL;
+@@ -461,15 +461,23 @@ static int esp32s31_spi_transfer_one(struct spi_controller *ctlr,
+ 	esp32s31_spi_config_tx_phase(es);
+ 	esp32s31_spi_config_tx_format(es);
+ 	esp32s31_spi_config_gpio_cs(es);
+-	esp32s31_spi_prepare_byte(es, tx[0]);
+-
+-	ret = esp32s31_spi_apply_config(es);
+-	if (ret)
+-		return ret;
+-
+-	ret = esp32s31_spi_start_transfer(es);
+-	if (ret)
+-		return ret;
++	/* SPI 核心在整个回调期间保持 GPIO 片选有效。 */
++	while (remaining) {
++		unsigned int chunk = min(remaining, ESP32S31_SPI_PIO_BYTES);
++
++		esp32s31_spi_fill_pio(es, tx, chunk);
++		ret = esp32s31_spi_apply_config(es);
++		if (ret)
++			return ret;
++		ret = esp32s31_spi_start_transfer(es);
++		if (ret)
++			return ret;
++
++		tx += chunk;
++		remaining -= chunk;
++		if (remaining)
++			cond_resched();
++	}
+ 
+ 	transfer->effective_speed_hz = ESP32S31_SPI_TEST_SPEED_HZ;
+ 
+@@ -649,8 +657,6 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 	ctlr->max_speed_hz = ESP32S31_SPI_TEST_SPEED_HZ;
+ 	ctlr->flags = SPI_CONTROLLER_NO_RX;
+ 	ctlr->use_gpio_descriptors = true;
+-	ctlr->max_transfer_size = esp32s31_spi_max_size;
+-	ctlr->max_message_size = esp32s31_spi_max_size;
+ 	ctlr->setup = esp32s31_spi_setup;
+ 	ctlr->prepare_message = esp32s31_spi_prepare_message;
+ 	ctlr->transfer_one = esp32s31_spi_transfer_one;
+@@ -669,7 +675,7 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 
+ 	dev_info(dev,
+ 		 "SPI controller registered: bus=%d, core=%lu Hz, "
+-		 "mode=0, target_sck=%u Hz, single-byte TX\n",
++		 "mode=0, target_sck=%u Hz, PIO TX\n",
+ 		 ctlr->bus_num, rate, ESP32S31_SPI_TEST_SPEED_HZ);
+ 
+ 	return 0;

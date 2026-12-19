@@ -1,0 +1,581 @@
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -11,7 +11,7 @@
+     };
+     chosen {
+         stdout-path = "serial0:115200n8";
+-        bootargs = "earlycon=sbi console=ttyS0 root=mtd:rootfs rootfstype=cramfs ro swiotlb=128 spidev.bufsiz=16384 g_ncm.qmult=1";
++        bootargs = "earlycon=sbi console=ttyS0 root=mtd:rootfs rootfstype=cramfs ro swiotlb=128 spidev.bufsiz=32768 g_ncm.qmult=1";
+     };
+ };
+ &emac { status = "disabled"; };
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -36,6 +36,7 @@
+  */
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+@@ -48,10 +49,12 @@
+  * 阶段一：devm_kzalloc 的内存申请接口，给私有数据分配并清零存储。
+  */
+ #include <linux/slab.h>
++#include <linux/sizes.h>
+ #include <linux/bits.h>
+ #include <linux/iopoll.h>
+ #include <linux/bitfield.h>
+ #include <linux/spi/spi.h>
++#include <linux/sysfs.h>
+ 
+ /*
+  * 阶段一：SPI 自身 CMD 寄存器偏移，依据 ESP-IDF 的 SPI_CMD_REG；
+@@ -164,7 +167,8 @@
+ #define S31_TX_DESC_EOF			BIT(30)
+ #define S31_TX_DESC_OWNER		BIT(31)
+ #define S31_TX_DESC_BYTES		4032U
+-#define S31_TX_DMA_BYTES		16384U
++/* A 44-row 360px RGB565 stripe fits without raising the allocation order. */
++#define S31_TX_DMA_BYTES		31680U
+ #define S31_TX_DMA_MIN_BYTES		4096U
+ #define S31_TX_DMA_IRQ_TIMEOUT_MS	50
+ #define S31_TX_DMA_DESC_COUNT		DIV_ROUND_UP(S31_TX_DMA_BYTES, S31_TX_DESC_BYTES)
+@@ -185,6 +189,9 @@
+ 	u8 data[S31_TX_DMA_BYTES] __aligned(64);
+ };
+ 
++static_assert(S31_TX_DMA_BYTES <= (ESP32S31_SPI_MS_DATA_BITLEN + 1) / 8);
++static_assert(sizeof(struct s31_spi_dma_buffer) <= SZ_32K);
++
+ static bool spi3_tx_dma = true;
+ module_param(spi3_tx_dma, bool, 0644);
+ MODULE_PARM_DESC(spi3_tx_dma, "Use AXI PDMA for large aligned SPI3 Quad transfers");
+@@ -193,6 +200,52 @@
+ module_param(spi3_dma_completed, uint, 0444);
+ MODULE_PARM_DESC(spi3_dma_completed, "Completed SPI3 DMA blocks since boot");
+ 
++static bool spi3_dma_profile;
++module_param(spi3_dma_profile, bool, 0644);
++MODULE_PARM_DESC(spi3_dma_profile, "Collect timing of completed SPI3 DMA blocks");
++
++struct s31_spi_dma_timing {
++	u64 blocks;
++	u64 bytes;
++	u64 copy_ns;
++	u64 descriptors_ns;
++	u64 launch_ns;
++	u64 start_to_irq_ns;
++	u64 irq_to_wake_ns;
++	u64 finish_ns;
++	u64 transfers;
++	u64 pio_ns;
++	u64 dma_transfer_ns;
++	u64 dma_path_ns;
++};
++
++static DEFINE_SPINLOCK(spi3_dma_timing_lock);
++static struct s31_spi_dma_timing spi3_dma_timing;
++
++static int spi3_dma_timing_get(char *buf, const struct kernel_param *kp)
++{
++	struct s31_spi_dma_timing timing;
++
++	spin_lock(&spi3_dma_timing_lock);
++	timing = spi3_dma_timing;
++	spin_unlock(&spi3_dma_timing_lock);
++
++	return sysfs_emit(buf,
++		"blocks=%llu bytes=%llu copy_ns=%llu descriptors_ns=%llu "
++		"launch_ns=%llu start_to_irq_ns=%llu irq_to_wake_ns=%llu finish_ns=%llu "
++		"transfers=%llu pio_ns=%llu dma_transfer_ns=%llu dma_path_ns=%llu\n",
++		timing.blocks, timing.bytes, timing.copy_ns, timing.descriptors_ns,
++		timing.launch_ns, timing.start_to_irq_ns, timing.irq_to_wake_ns,
++		timing.finish_ns, timing.transfers, timing.pio_ns,
++		timing.dma_transfer_ns, timing.dma_path_ns);
++}
++
++static const struct kernel_param_ops spi3_dma_timing_ops = {
++	.get = spi3_dma_timing_get,
++};
++module_param_cb(spi3_dma_timing, &spi3_dma_timing_ops, NULL, 0444);
++MODULE_PARM_DESC(spi3_dma_timing, "Accumulated SPI3 DMA diagnostic times in nanoseconds");
++
+ /*
+  * 阶段一：每个设备实例独立保存资源，避免 base 只存在于 probe 局部。
+  * 结构体存的是资源句柄，不是直接覆盖硬件寄存器的位域结构体。
+@@ -229,6 +282,8 @@
+ 	struct completion dma_done;
+ 	int dma_irq;
+ 	bool dma_armed;
++	bool dma_profile_armed;
++	u64 dma_irq_ns;
+ };
+ 
+ static int esp32s31_spi_wait_idle(struct esp32s31_spi *es)
+@@ -564,6 +619,8 @@
+ 	if (!READ_ONCE(es->dma_armed) ||
+ 	    !(readl(es->base + ESP32S31_SPI_DMA_INT_RAW) & S31_SPI_DMA_IRQ_STATUS))
+ 		return IRQ_NONE;
++	if (READ_ONCE(es->dma_profile_armed))
++		es->dma_irq_ns = ktime_get_ns();
+ 	writel(0, es->base + ESP32S31_SPI_DMA_INT_ENA);
+ 	WRITE_ONCE(es->dma_armed, false);
+ 	complete(&es->dma_done);
+@@ -571,13 +628,15 @@
+ }
+ 
+ static void esp32s31_spi_prepare_descs(struct esp32s31_spi *es, const u8 *tx,
+-				      unsigned int len)
++				      unsigned int len, u64 *copied_ns)
+ {
+ 	dma_addr_t data_addr = es->dma_addr + offsetof(struct s31_spi_dma_buffer, data);
+ 	unsigned int offset = 0;
+ 	unsigned int index = 0;
+ 
+ 	memcpy(es->dma_buffer->data, tx, len);
++	if (copied_ns)
++		*copied_ns = ktime_get_ns();
+ 	while (offset < len) {
+ 		struct s31_spi_dma_desc *desc = &es->dma_buffer->desc[index];
+ 		unsigned int bytes = min(len - offset, S31_TX_DESC_BYTES);
+@@ -600,10 +659,17 @@
+ static int esp32s31_spi_dma_block(struct esp32s31_spi *es, const u8 *tx,
+ 				   unsigned int len)
+ {
++	bool profile = READ_ONCE(spi3_dma_profile);
++	u64 begin_ns = 0, copied_ns = 0, prepared_ns = 0;
++	u64 started_ns = 0, woke_ns = 0;
+ 	u32 dma_conf, spi_status, dma_status, link;
+ 	int ret;
+ 
+-	esp32s31_spi_prepare_descs(es, tx, len);
++	if (profile)
++		begin_ns = ktime_get_ns();
++	esp32s31_spi_prepare_descs(es, tx, len, profile ? &copied_ns : NULL);
++	if (profile)
++		prepared_ns = ktime_get_ns();
+ 
+ 	writel(0, es->dma_base + AXI_TX_ENA);
+ 	writel(AXI_TX_RESET, es->dma_base + AXI_TX_CONF0);
+@@ -624,9 +690,12 @@
+ 		goto stop;
+ 	writel(S31_SPI_DMA_IRQ_STATUS, es->base + ESP32S31_SPI_DMA_INT_CLR);
+ 	reinit_completion(&es->dma_done);
++	WRITE_ONCE(es->dma_profile_armed, profile);
+ 	WRITE_ONCE(es->dma_armed, true);
+ 	writel(S31_SPI_DMA_IRQ_STATUS, es->base + ESP32S31_SPI_DMA_INT_ENA);
+ 	writel(AXI_TX_LINK_START, es->dma_base + AXI_TX_LINK);
++	if (profile)
++		started_ns = ktime_get_ns();
+ 	writel(ESP32S31_SPI_CMD_USR, es->base + ESP32S31_SPI_CMD);
+ 
+ 	if (!wait_for_completion_timeout(&es->dma_done,
+@@ -635,6 +704,8 @@
+ 		goto stop;
+ 	}
+ 
++	if (profile)
++		woke_ns = ktime_get_ns();
+ 	spi_status = readl(es->base + ESP32S31_SPI_DMA_INT_RAW);
+ 	ret = esp32s31_spi_wait_idle(es);
+ 	if (ret)
+@@ -654,6 +725,22 @@
+ 	if (ret)
+ 		goto stop;
+ 	WRITE_ONCE(spi3_dma_completed, spi3_dma_completed + 1);
++	if (profile) {
++		/* The completion pairs this read with the IRQ timestamp. */
++		u64 irq_ns = es->dma_irq_ns;
++		u64 done_ns = ktime_get_ns();
++
++		spin_lock(&spi3_dma_timing_lock);
++		spi3_dma_timing.blocks++;
++		spi3_dma_timing.bytes += len;
++		spi3_dma_timing.copy_ns += copied_ns - begin_ns;
++		spi3_dma_timing.descriptors_ns += prepared_ns - copied_ns;
++		spi3_dma_timing.launch_ns += started_ns - prepared_ns;
++		spi3_dma_timing.start_to_irq_ns += irq_ns - started_ns;
++		spi3_dma_timing.irq_to_wake_ns += woke_ns - irq_ns;
++		spi3_dma_timing.finish_ns += done_ns - woke_ns;
++		spin_unlock(&spi3_dma_timing_lock);
++	}
+ 	return 0;
+ 
+ stop:
+@@ -695,11 +782,12 @@
+ 	return ret;
+ }
+ 
+-static int esp32s31_spi_transfer_one(struct spi_controller *ctlr,
++static int esp32s31_spi_do_transfer(struct spi_controller *ctlr,
+ 				    struct spi_device *spi,
+-				    struct spi_transfer *transfer)
++				    struct spi_transfer *transfer, bool profile)
+ {
+ 	struct esp32s31_spi *es = spi_controller_get_devdata(ctlr);
++	u64 transfer_start = profile ? ktime_get_ns() : 0;
+ 	const u8 *tx = transfer->tx_buf;
+ 	unsigned int remaining = transfer->len;
+ 	int ret;
+@@ -728,10 +816,21 @@
+ 	if (es->dma_buffer && READ_ONCE(spi3_tx_dma) &&
+ 	    transfer->tx_nbits == SPI_NBITS_QUAD && remaining >= S31_TX_DMA_MIN_BYTES &&
+ 	    IS_ALIGNED(remaining, 4)) {
++		u64 dma_start = profile ? ktime_get_ns() : 0;
++
+ 		ret = esp32s31_spi_transfer_dma(es, tx, remaining);
+ 		if (ret)
+ 			return ret;
+ 		transfer->effective_speed_hz = transfer->speed_hz;
++		if (profile) {
++			u64 now = ktime_get_ns();
++
++			spin_lock(&spi3_dma_timing_lock);
++			spi3_dma_timing.transfers++;
++			spi3_dma_timing.dma_transfer_ns += now - transfer_start;
++			spi3_dma_timing.dma_path_ns += now - dma_start;
++			spin_unlock(&spi3_dma_timing_lock);
++		}
+ 		return 0;
+ 	}
+ 
+@@ -755,10 +854,29 @@
+ 
+ 	transfer->effective_speed_hz = transfer->speed_hz;
+ 
++	if (profile) {
++		u64 now = ktime_get_ns();
++
++		spin_lock(&spi3_dma_timing_lock);
++		spi3_dma_timing.transfers++;
++		spi3_dma_timing.pio_ns += now - transfer_start;
++		spin_unlock(&spi3_dma_timing_lock);
++	}
++
+ 	/* 同步轮询已结束，返回 0；不再通知异步 transfer completion。 */
+ 	return 0;
+ }
+ 
++static int esp32s31_spi_transfer_one(struct spi_controller *ctlr,
++				    struct spi_device *spi,
++				    struct spi_transfer *transfer)
++{
++	struct esp32s31_spi *es = spi_controller_get_devdata(ctlr);
++
++	return esp32s31_spi_do_transfer(ctlr, spi, transfer,
++				       es->is_spi3 && READ_ONCE(spi3_dma_profile));
++}
++
+ static void esp32s31_spi_handle_err(struct spi_controller *ctlr,
+ 				   struct spi_message *message)
+ {
+--- a/drivers/spi/spidev.c
++++ b/drivers/spi/spidev.c
+@@ -13,10 +13,15 @@
+ #include <linux/device.h>
+ #include <linux/err.h>
+ #include <linux/list.h>
++#include <linux/ktime.h>
++#include <linux/spinlock.h>
++#include <linux/sysfs.h>
+ #include <linux/errno.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
++#include <linux/mm.h>
++#include <linux/vmalloc.h>
+ #include <linux/property.h>
+ #include <linux/slab.h>
+ #include <linux/compat.h>
+@@ -79,6 +84,10 @@
+ 	u8			*tx_buffer;
+ 	u8			*rx_buffer;
+ 	u32			speed_hz;
++
++	/* spi_lock protects the owner and its mapped frame. */
++	struct file		*panel_owner;
++	void			*panel_frame;
+ };
+ 
+ static LIST_HEAD(device_list);
+@@ -88,6 +97,42 @@
+ module_param(bufsiz, uint, S_IRUGO);
+ MODULE_PARM_DESC(bufsiz, "data bytes in biggest supported SPI message");
+ 
++/* Temporary timing for the Mosaico panel on SPI3.0. */
++static bool panel_profile;
++module_param(panel_profile, bool, 0644);
++
++struct spidev_panel_timing {
++	u64 messages;
++	u64 bytes;
++	u64 ioctl_ns;
++	u64 message_ns;
++	u64 tx_copy_ns;
++	u64 build_ns;
++	u64 sync_ns;
++};
++
++static DEFINE_SPINLOCK(panel_timing_lock);
++static struct spidev_panel_timing panel_timing;
++
++static int spidev_panel_timing_get(char *buf, const struct kernel_param *kp)
++{
++	struct spidev_panel_timing t;
++
++	spin_lock(&panel_timing_lock);
++	t = panel_timing;
++	spin_unlock(&panel_timing_lock);
++	return sysfs_emit(buf,
++		"messages=%llu bytes=%llu ioctl_ns=%llu message_ns=%llu "
++		"tx_copy_ns=%llu build_ns=%llu sync_ns=%llu\n",
++		t.messages, t.bytes, t.ioctl_ns, t.message_ns,
++		t.tx_copy_ns, t.build_ns, t.sync_ns);
++}
++
++static const struct kernel_param_ops panel_timing_ops = {
++	.get = spidev_panel_timing_get,
++};
++module_param_cb(panel_timing, &panel_timing_ops, NULL, 0444);
++
+ /*-------------------------------------------------------------------------*/
+ 
+ static ssize_t
+@@ -102,6 +147,97 @@
+ 	return status;
+ }
+ 
++/* Private board experiment: present one 360x480 RGB565 frame. */
++#define MOSAICO_PANEL_PRESENT	_IO(SPI_IOC_MAGIC, 0x40)
++#define MOSAICO_PANEL_BYTES	(360 * 480 * 2)
++
++static bool spidev_is_mosaico_panel(struct spi_device *spi)
++{
++	return spi->controller->bus_num == 3 && spi_get_chipselect(spi, 0) == 0 &&
++		device_property_match_string(&spi->dev, "compatible", "chipone,co5300") >= 0;
++}
++
++static int spidev_panel_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct spidev_data *spidev = filp->private_data;
++	void *frame;
++	int ret = -ENODEV;
++
++	if (vma->vm_pgoff || vma->vm_end - vma->vm_start != PAGE_ALIGN(MOSAICO_PANEL_BYTES) ||
++	    !(vma->vm_flags & VM_SHARED) || !(vma->vm_flags & VM_WRITE) ||
++	    (vma->vm_flags & VM_EXEC))
++		return -EINVAL;
++
++	mutex_lock(&spidev->spi_lock);
++	if (!spidev->spi || !spidev_is_mosaico_panel(spidev->spi))
++		goto out;
++	if (spidev->panel_owner && spidev->panel_owner != filp) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	frame = spidev->panel_frame;
++	if (!frame) {
++		frame = vmalloc_user(PAGE_ALIGN(MOSAICO_PANEL_BYTES));
++		if (!frame) {
++			ret = -ENOMEM;
++			goto out;
++		}
++	}
++
++	vm_flags_clear(vma, VM_MAYEXEC);
++	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
++	ret = remap_vmalloc_range(vma, frame, 0);
++	if (ret) {
++		if (!spidev->panel_frame)
++			vfree(frame);
++		goto out;
++	}
++	spidev->panel_frame = frame;
++	spidev->panel_owner = filp;
++out:
++	mutex_unlock(&spidev->spi_lock);
++	return ret;
++}
++
++static int spidev_panel_present(struct spidev_data *spidev, struct file *filp)
++{
++	static const u8 ramwr[] = {0x32, 0, 0x2c, 0};
++	struct spi_device *spi = spidev->spi;
++	struct spi_transfer transfers[] = {
++		{
++			.tx_buf = ramwr,
++			.len = sizeof(ramwr),
++			.speed_hz = 1000000,
++			.bits_per_word = 8,
++			.tx_nbits = SPI_NBITS_SINGLE,
++		}, {
++			.tx_buf = spidev->panel_frame,
++			.len = MOSAICO_PANEL_BYTES,
++			.speed_hz = spidev->speed_hz,
++			.bits_per_word = 8,
++			.tx_nbits = SPI_NBITS_QUAD,
++		},
++	};
++	struct spi_message message;
++	int ret;
++
++	lockdep_assert_held(&spidev->spi_lock);
++	if (!spidev_is_mosaico_panel(spi))
++		return -ENOTTY;
++	if (spidev->panel_owner != filp || !spidev->panel_frame)
++		return -ENXIO;
++	if (!(spi->mode & SPI_TX_QUAD) || (spi->mode & (SPI_CPOL | SPI_CPHA)))
++		return -EINVAL;
++	spi_message_init_with_transfers(&message, transfers, ARRAY_SIZE(transfers));
++
++	/* The controller copies the mapped source into its SRAM DMA buffer. */
++	ret = spidev_sync_unlocked(spi, &message);
++	if (ret < 0)
++		return ret;
++	return ret == sizeof(ramwr) + MOSAICO_PANEL_BYTES ? 0 : -EIO;
++}
++
+ static ssize_t
+ spidev_sync(struct spidev_data *spidev, struct spi_message *message)
+ {
+@@ -208,8 +344,10 @@
+ }
+ 
+ static int spidev_message(struct spidev_data *spidev,
+-		struct spi_ioc_transfer *u_xfers, unsigned n_xfers)
++		struct spi_ioc_transfer *u_xfers, unsigned n_xfers,
++		struct spidev_panel_timing *timing)
+ {
++	u64 start = timing ? ktime_get_ns() : 0, sync_start;
+ 	struct spi_message	msg;
+ 	struct spi_transfer	*k_xfers;
+ 	struct spi_transfer	*k_tmp;
+@@ -264,17 +402,23 @@
+ 			rx_buf += len_aligned;
+ 		}
+ 		if (u_tmp->tx_buf) {
++			u64 copy_start;
++
+ 			/* this transfer needs space in TX bounce buffer */
+ 			tx_total += len_aligned;
+ 			if (tx_total > bufsiz) {
+ 				status = -EMSGSIZE;
+ 				goto done;
+ 			}
++			copy_start = timing ? ktime_get_ns() : 0;
++
+ 			k_tmp->tx_buf = tx_buf;
+ 			if (copy_from_user(tx_buf, (const u8 __user *)
+ 						(uintptr_t) u_tmp->tx_buf,
+ 					u_tmp->len))
+ 				goto done;
++			if (timing)
++				timing->tx_copy_ns += ktime_get_ns() - copy_start;
+ 			tx_buf += len_aligned;
+ 		}
+ 
+@@ -304,7 +448,12 @@
+ 		spi_message_add_tail(k_tmp, &msg);
+ 	}
+ 
++	sync_start = timing ? ktime_get_ns() : 0;
+ 	status = spidev_sync_unlocked(spidev->spi, &msg);
++	if (timing) {
++		timing->build_ns = sync_start - start;
++		timing->sync_ns = ktime_get_ns() - sync_start;
++	}
+ 	if (status < 0)
+ 		goto done;
+ 
+@@ -325,6 +474,8 @@
+ 
+ done:
+ 	kfree(k_xfers);
++	if (timing)
++		timing->message_ns = ktime_get_ns() - start;
+ 	return status;
+ }
+ 
+@@ -361,6 +512,9 @@
+ 	u32			tmp;
+ 	unsigned		n_ioc;
+ 	struct spi_ioc_transfer	*ioc;
++	struct spidev_panel_timing sample = {};
++	bool measure = false;
++	u64 start = READ_ONCE(panel_profile) ? ktime_get_ns() : 0;
+ 
+ 	/* Check type and command number */
+ 	if (_IOC_TYPE(cmd) != SPI_IOC_MAGIC)
+@@ -388,6 +542,9 @@
+ 	mutex_lock(&spidev->buf_lock);
+ 
+ 	switch (cmd) {
++	case MOSAICO_PANEL_PRESENT:
++		retval = spidev_panel_present(spidev, filp);
++		break;
+ 	/* read requests */
+ 	case SPI_IOC_RD_MODE:
+ 	case SPI_IOC_RD_MODE32:
+@@ -505,7 +662,8 @@
+ 			break;	/* n_ioc is also 0 */
+ 
+ 		/* translate to spi_message, execute */
+-		retval = spidev_message(spidev, ioc, n_ioc);
++		measure = start && ctlr->bus_num == 3 && spi_get_chipselect(spi, 0) == 0;
++		retval = spidev_message(spidev, ioc, n_ioc, measure ? &sample : NULL);
+ 		kfree(ioc);
+ 		break;
+ 	}
+@@ -513,6 +671,19 @@
+ 	mutex_unlock(&spidev->buf_lock);
+ 	spi_dev_put(spi);
+ 	mutex_unlock(&spidev->spi_lock);
++	if (measure && retval > 0) {
++		u64 now = ktime_get_ns();
++
++		spin_lock(&panel_timing_lock);
++		panel_timing.messages++;
++		panel_timing.bytes += retval;
++		panel_timing.ioctl_ns += now - start;
++		panel_timing.message_ns += sample.message_ns;
++		panel_timing.tx_copy_ns += sample.tx_copy_ns;
++		panel_timing.build_ns += sample.build_ns;
++		panel_timing.sync_ns += sample.sync_ns;
++		spin_unlock(&panel_timing_lock);
++	}
+ 	return retval;
+ }
+ 
+@@ -560,7 +731,7 @@
+ 	}
+ 
+ 	/* translate to spi_message, execute */
+-	retval = spidev_message(spidev, ioc, n_ioc);
++	retval = spidev_message(spidev, ioc, n_ioc, NULL);
+ 	kfree(ioc);
+ 
+ done:
+@@ -645,6 +816,12 @@
+ 	filp->private_data = NULL;
+ 
+ 	mutex_lock(&spidev->spi_lock);
++	/* A VMA holds a file reference, so release follows the last unmap. */
++	if (spidev->panel_owner == filp) {
++		vfree(spidev->panel_frame);
++		spidev->panel_frame = NULL;
++		spidev->panel_owner = NULL;
++	}
+ 	/* ... after we unbound from the underlying device? */
+ 	dofree = (spidev->spi == NULL);
+ 	mutex_unlock(&spidev->spi_lock);
+@@ -683,6 +860,7 @@
+ 	.read =		spidev_read,
+ 	.unlocked_ioctl = spidev_ioctl,
+ 	.compat_ioctl = spidev_compat_ioctl,
++	.mmap =		spidev_panel_mmap,
+ 	.open =		spidev_open,
+ 	.release =	spidev_release,
+ };

@@ -30,4 +30,6 @@ if [ ! -x "$ORCH" ]; then
     exit 1
 fi
 
+board_dir=$(cd "$(dirname "$0")" && pwd)
+python3 "$board_dir/usb_identity.py" "$IMAGES_DIR"
 exec "$ORCH" esp32s31 "$STORAGE_TYPE" "$IMAGES_DIR"

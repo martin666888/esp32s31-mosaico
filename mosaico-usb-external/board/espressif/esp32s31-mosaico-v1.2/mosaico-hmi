@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+log=/run/mosaico-hmi.log
+exec >>"$log" 2>&1
+spi=/sys/bus/spi/devices/spi3.0
+gpio=
+for chip in /sys/bus/gpio/devices/gpiochip*; do
+    case "$(readlink "$chip")" in
+        */20583000.gpio/*) gpio="/dev/${chip##*/}"; break ;;
+    esac
+done
+[ -c "$gpio" ]
+[ -c /dev/i2c-0 ]
+if [ ! -c /dev/spidev3.0 ]; then
+    printf '%s\n' spidev > "$spi/driver_override"
+    printf '%s\n' spi3.0 > /sys/bus/spi/drivers/spidev/bind
+fi
+# The panel test powers and initializes CO5300 and must stay alive to hold its GPIO lines.
+/usr/bin/mosaico-panel-test /dev/spidev3.0 "$gpio" --hold &
+panel=$!
+tries=0
+until grep -q 'black frame sent' "$log"; do
+    kill -0 "$panel" || exit 1
+    tries=$((tries + 1))
+    [ "$tries" -le 100 ] || exit 1
+    sleep 0.1
+done
+# After CO5300 reports a black frame, replay only selected kernel messages once.
+asset=/usr/share/mosaico/character.rgb565
+if ! dmesg | /usr/bin/mosaico-boot-splash "$asset"; then
+    echo "Startup animation unavailable, opening home directly"
+fi
+
+# The home app owns touch. It starts the real camera on demand and reuses it.
+# Bound the log even if a user leaves the device running for days.
+while :; do
+    /usr/bin/mosaico-character "$asset" /usr/bin/mosaico-camera 2>&1 |
+    (
+        lines=0
+        while IFS= read -r line; do
+            printf '%s\n' "$line"
+            lines=$((lines + 1))
+            if [ "$lines" -ge 48 ]; then
+                cat >/dev/null
+                break
+            fi
+        done
+    ) > /run/mosaico-home.log
+    sleep 5
+done

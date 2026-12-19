@@ -1,0 +1,611 @@
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+index b43a597b3945cfff8a4ebe3102514f491e7c207b..0448fc405f6e9a12045ddf3df0535b55138fb05a 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -82,3 +82,25 @@ &i2c0_pins {
+ &i2c0 {
+     status = "okay";
+ };
++
++/* ESP-Mosaico V1.2 board guide uses GPIO40 for DAC data output. */
++&espfunc {
++    i2s0_tx_pins: i2s0-tx-pins {
++        pinmux = <ESP_PINMUX(54, ESP_FUNC_S31_I2S0_MCLK_ID)>,
++                 <ESP_PINMUX(37, ESP_FUNC_S31_I2S0_BCK_ID)>,
++                 <ESP_PINMUX(49, ESP_FUNC_S31_I2S0_WS_ID)>,
++                 <ESP_PINMUX(40, ESP_FUNC_S31_I2S0_DOUT_ID)>;
++        bias-disable;
++        drive-push-pull;
++        drive-strength = <5>;
++        output-enable;
++    };
++};
++
++&i2s0 {
++    status = "okay";
++    pinctrl-names = "default";
++    pinctrl-0 = <&i2s0_tx_pins>;
++    esp,codec-bus = <&i2c0>;
++    amp-gpios = <&gpio 45 GPIO_ACTIVE_HIGH>;
++};
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31.dts b/arch/riscv/boot/dts/espressif/esp32s31.dts
+index b93578ccbcb531f2c2bbf93d2feb3e874256686a..14dada0bd803c194228b382983ea01cdddba0e9f 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31.dts
+@@ -253,6 +253,17 @@ hp_alive_sys: syscon@20589000 {
+ 			reg = <0x20589000 0x100>;
+ 		};
+ 
++		i2s0: i2s@20387000 {
++			compatible = "esp,mosaico-v1.2-pcm";
++			reg = <0x20387000 0x1000>, <0x20343000 0x1000>;
++			reg-names = "i2s", "dma";
++			clocks = <&clk ESP_S31_CLK_I2S0_APB>;
++			resets = <&rst ESP_S31_RST_I2S0>;
++			esp,clkrst = <&sysctl>;
++			esp,hp-alive = <&hp_alive_sys>;
++			status = "disabled";
++		};
++
+ 		i2c0: i2c@20385000 {
+ 			compatible = "esp,esp32s31-i2c";
+ 			reg = <0x20385000 0x1000>;
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index b9c11f67315f0bc0b5a4a4100ebd315fac25927e..94975b7c314aeafca2d45a3f932e3319333211cb 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -5,6 +5,13 @@
+ 
+ menu "Misc devices"
+ 
++config ESP32S31_MOSAICO_PCM
++	bool "ESP-Mosaico V1.2 speaker PCM playback"
++	depends on RISCV && OF && I2C && GPIOLIB && HAS_DMA && MFD_SYSCON
++	help
++	  Play finite 16 kHz stereo S16_LE PCM clips on the ESP-Mosaico
++	  V1.2 speaker through I2S0, AHB PDMA and the ES8311 codec.
++
+ config SENSORS_LIS3LV02D
+ 	tristate
+ 	depends on INPUT
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index b32a2597d2467bc8883ef81a89ab76544c3c9285..75ac41f6066118d929d9550ee34f704286028e1e 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -4,6 +4,7 @@
+ #
+ 
+ obj-$(CONFIG_IBM_ASM)		+= ibmasm/
++obj-$(CONFIG_ESP32S31_MOSAICO_PCM) += esp32s31-mosaico-pcm.o
+ obj-$(CONFIG_IBMVMC)		+= ibmvmc.o
+ obj-$(CONFIG_AD525X_DPOT)	+= ad525x_dpot.o
+ obj-$(CONFIG_AD525X_DPOT_I2C)	+= ad525x_dpot-i2c.o
+diff --git a/drivers/misc/esp32s31-mosaico-pcm.c b/drivers/misc/esp32s31-mosaico-pcm.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..00adef3b09b929d77832d7f12915db349c85f922
+--- /dev/null
++++ b/drivers/misc/esp32s31-mosaico-pcm.c
+@@ -0,0 +1,523 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ESP-Mosaico V1.2 board speaker playback. The I2S0 and AHB PDMA
++ * sequences follow the ESP32-S31 ESP-IDF i2s_ll and gdma_ll headers.
++ * This board interface accepts finite 16 kHz stereo S16_LE PCM clips.
++ */
++#include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kref.h>
++#include <linux/mfd/syscon.h>
++#include <linux/miscdevice.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
++#include <linux/slab.h>
++#include <linux/uaccess.h>
++
++#define S31_PDMA_CTRL		0x7c
++#define PDMA_CLK_EN		BIT(0)
++#define PDMA_RESET		BIT(1)
++#define S31_I2S0_RX_CTRL		0xe8
++#define I2S0_MCLK_FROM_TX	BIT(11)
++#define S31_I2S0_TX_CTRL		0xf0
++#define I2S0_TX_CLK_EN		BIT(0)
++#define I2S0_TX_SOURCE		GENMASK(2, 1)
++#define I2S0_TX_DIV_N		GENMASK(10, 3)
++#define S31_I2S0_TX_DIV		0xf4
++#define I2S0_TX_DIV_X		GENMASK(8, 0)
++#define I2S0_TX_DIV_Y		GENMASK(17, 9)
++#define I2S0_TX_DIV_Z		GENMASK(26, 18)
++#define I2S0_TX_DIV_YN1		BIT(27)
++#define S31_I2S0_PAD_CTRL	0x08
++#define I2S0_PAD_MCLK_EN	BIT(31)
++
++#define I2S_TX_CONF		0x24
++#define TX_RESET		BIT(0)
++#define TX_FIFO_RESET		BIT(1)
++#define TX_START		BIT(2)
++#define TX_UPDATE		BIT(8)
++#define TX_PCM_BYPASS		BIT(12)
++#define TX_MSB_SHIFT		BIT(13)
++#define TX_LEFT_ALIGN		BIT(15)
++#define TX_TDM_EN		BIT(19)
++#define TX_BCK_DIV		GENMASK(26, 21)
++#define I2S_TX_CONF1		0x2c
++#define TX_WS_WIDTH		GENMASK(8, 0)
++#define TX_DATA_BITS		GENMASK(18, 14)
++#define TX_HALF_FRAME_BITS	GENMASK(26, 19)
++#define TX_SLOT_BITS		GENMASK(31, 27)
++#define I2S_TX_TDM_CTRL		0x54
++#define TX_SLOT_COUNT		GENMASK(19, 16)
++#define TX_ACTIVE_SLOTS		GENMASK(15, 0)
++
++#define PDMA_TX_RAW		0x50
++#define PDMA_TX_ENA		0x58
++#define PDMA_TX_CLR		0x5c
++#define DMA_DESC_ERR		BIT(2)
++#define DMA_TOTAL_EOF		BIT(3)
++#define DMA_TX_STATUS		GENMASK(5, 0)
++#define PDMA_MISC		0xa4
++#define DMA_REG_CLK_EN		BIT(3)
++#define PDMA_TX_CONF		0x180
++#define DMA_CHANNEL_RESET	BIT(0)
++#define DMA_EOF_ON_POP		BIT(3)
++#define PDMA_TX_CONF1		0x184
++#define DMA_CHECK_OWNER		BIT(12)
++#define PDMA_TX_LINK		0x190
++#define DMA_LINK_STOP		BIT(0)
++#define DMA_LINK_START		BIT(1)
++#define DMA_LINK_PARK		BIT(3)
++#define PDMA_TX_DESC		0x194
++#define PDMA_TX_PERIPH		0x1b8
++#define DMA_PERIPH_I2S0_TX0	1
++#define PDMA_MEM_START		0x600
++#define PDMA_MEM_END		0x604
++
++#define DESC_SIZE		GENMASK(11, 0)
++#define DESC_LENGTH		GENMASK(23, 12)
++#define DESC_EOF		BIT(30)
++#define DESC_OWNER		BIT(31)
++#define CLIP_BYTES		(64 * 1024)
++#define DESC_MAX_BYTES		4092
++#define DESC_COUNT		DIV_ROUND_UP(CLIP_BYTES, DESC_MAX_BYTES)
++#define PCM_RATE		16000
++#define FRAME_BYTES		4
++
++struct s31_pcm_desc {
++	__le32 control;
++	__le32 buffer;
++	__le32 next;
++};
++
++struct s31_pcm {
++	struct miscdevice misc;
++	struct mutex lock;
++	struct kref refs;
++	bool detached;
++	bool dma_in_reset;
++	struct device *dev;
++	void __iomem *i2s;
++	void __iomem *dma;
++	struct regmap *clkrst;
++	struct regmap *alive;
++	struct gpio_desc *amp;
++	struct i2c_client *codec;
++	struct s31_pcm_desc *descs;
++	dma_addr_t desc_addr;
++	void *samples;
++	dma_addr_t sample_addr;
++};
++
++static int s31_pcm_clock(struct s31_pcm *pcm)
++{
++	const unsigned int fraction_mask = I2S0_TX_DIV_X | I2S0_TX_DIV_Y |
++					   I2S0_TX_DIV_Z | I2S0_TX_DIV_YN1;
++	int ret;
++
++	/* The S31 divider must pass through a small ratio before target N. */
++	ret = regmap_write_bits(pcm->clkrst, S31_I2S0_TX_CTRL,
++				I2S0_TX_SOURCE | I2S0_TX_DIV_N | I2S0_TX_CLK_EN,
++				FIELD_PREP(I2S0_TX_DIV_N, 2));
++	if (ret)
++		return ret;
++	ret = regmap_update_bits(pcm->clkrst, S31_I2S0_TX_DIV, fraction_mask,
++				 FIELD_PREP(I2S0_TX_DIV_Y, 1));
++	if (ret)
++		return ret;
++
++	/*
++	 * 40 MHz / (9 + 49/64) = 4.096 MHz = 256 * 16 kHz.
++	 * For a fraction above 1/2, encode 1 - 15/64: Z=15,
++	 * X=64/15-1=3, Y=64%15=4, YN1=1.
++	 */
++	ret = regmap_update_bits(pcm->clkrst, S31_I2S0_TX_DIV, fraction_mask,
++				 I2S0_TX_DIV_YN1 |
++				 FIELD_PREP(I2S0_TX_DIV_Z, 15) |
++				 FIELD_PREP(I2S0_TX_DIV_Y, 4) |
++				 FIELD_PREP(I2S0_TX_DIV_X, 3));
++	if (ret)
++		return ret;
++	ret = regmap_write_bits(pcm->clkrst, S31_I2S0_TX_CTRL, I2S0_TX_DIV_N,
++				FIELD_PREP(I2S0_TX_DIV_N, 9));
++	if (ret)
++		return ret;
++	ret = regmap_set_bits(pcm->clkrst, S31_I2S0_RX_CTRL, I2S0_MCLK_FROM_TX);
++	if (ret)
++		return ret;
++	ret = regmap_set_bits(pcm->alive, S31_I2S0_PAD_CTRL, I2S0_PAD_MCLK_EN);
++	if (ret)
++		return ret;
++	return regmap_set_bits(pcm->clkrst, S31_I2S0_TX_CTRL, I2S0_TX_CLK_EN);
++}
++
++static int s31_pcm_config_i2s(struct s31_pcm *pcm)
++{
++	u32 config = TX_TDM_EN | TX_PCM_BYPASS | TX_MSB_SHIFT | TX_LEFT_ALIGN |
++		     FIELD_PREP(TX_BCK_DIV, 7);
++	u32 value;
++
++	/* Philips I2S, two 16-bit slots, WS low for left, BCK = MCLK / 8. */
++	writel(config | TX_RESET | TX_FIFO_RESET, pcm->i2s + I2S_TX_CONF);
++	writel(config, pcm->i2s + I2S_TX_CONF);
++	writel(FIELD_PREP(TX_WS_WIDTH, 15) | FIELD_PREP(TX_DATA_BITS, 15) |
++	       FIELD_PREP(TX_HALF_FRAME_BITS, 15) | FIELD_PREP(TX_SLOT_BITS, 15),
++	       pcm->i2s + I2S_TX_CONF1);
++	writel(FIELD_PREP(TX_SLOT_COUNT, 1) | FIELD_PREP(TX_ACTIVE_SLOTS, 3),
++	       pcm->i2s + I2S_TX_TDM_CTRL);
++	writel(config | TX_UPDATE, pcm->i2s + I2S_TX_CONF);
++	return readl_poll_timeout(pcm->i2s + I2S_TX_CONF, value,
++				  !(value & TX_UPDATE), 10, 10000);
++}
++
++static int s31_pcm_codec_enable(struct s31_pcm *pcm)
++{
++	/* ES8311 DAC mode as in Espressif esp_codec_dev. MCLK is external. */
++	static const u8 init[][2] = {
++		{ 0x0d, 0xfa }, { 0x44, 0x08 }, { 0x44, 0x08 },
++		{ 0x01, 0x30 }, { 0x02, 0x00 }, { 0x03, 0x10 },
++		{ 0x04, 0x20 }, { 0x05, 0x00 }, { 0x06, 0x03 },
++		{ 0x07, 0x00 }, { 0x08, 0xff }, { 0x0b, 0x00 },
++		{ 0x0c, 0x00 }, { 0x10, 0x1f }, { 0x11, 0x7f },
++		{ 0x00, 0x80 }, { 0x01, 0x3f },
++		{ 0x09, 0x0c }, { 0x0a, 0x4c },
++		{ 0x0e, 0x02 }, { 0x12, 0x00 }, { 0x14, 0x1a },
++		{ 0x0d, 0x01 }, { 0x15, 0x40 }, { 0x37, 0x08 },
++		{ 0x45, 0x00 }, { 0x32, 0xa8 }, { 0x31, 0x00 },
++	};
++	int id_hi, id_lo, ret;
++	unsigned int i;
++
++	id_hi = i2c_smbus_read_byte_data(pcm->codec, 0xfd);
++	if (id_hi < 0)
++		return id_hi;
++	id_lo = i2c_smbus_read_byte_data(pcm->codec, 0xfe);
++	if (id_lo < 0)
++		return id_lo;
++	if (id_hi != 0x83 || id_lo != 0x11)
++		return -ENODEV;
++
++	for (i = 0; i < ARRAY_SIZE(init); i++) {
++		ret = i2c_smbus_write_byte_data(pcm->codec, init[i][0], init[i][1]);
++		if (ret < 0)
++			return ret;
++	}
++	return 0;
++}
++
++static void s31_pcm_build_chain(struct s31_pcm *pcm, size_t count)
++{
++	size_t offset = 0;
++	unsigned int n = 0;
++
++	while (offset < count) {
++		size_t bytes = min_t(size_t, DESC_MAX_BYTES, count - offset);
++		bool last = offset + bytes == count;
++		u32 control = FIELD_PREP(DESC_SIZE, bytes) |
++			      FIELD_PREP(DESC_LENGTH, bytes) | DESC_OWNER;
++
++		if (last)
++			control |= DESC_EOF;
++		pcm->descs[n].control = cpu_to_le32(control);
++		pcm->descs[n].buffer = cpu_to_le32(pcm->sample_addr + offset);
++		pcm->descs[n].next = last ? 0 :
++			cpu_to_le32(pcm->desc_addr + (n + 1) * sizeof(*pcm->descs));
++		offset += bytes;
++		n++;
++	}
++	dma_wmb();
++}
++
++static int s31_pcm_play(struct s31_pcm *pcm, size_t count)
++{
++	u32 status = 0, link;
++	int ret;
++
++	ret = s31_pcm_clock(pcm);
++	if (ret)
++		goto clock_off;
++	ret = s31_pcm_config_i2s(pcm);
++	if (ret) {
++		dev_err(pcm->dev, "I2S TX update failed: %d\n", ret);
++		goto clock_off;
++	}
++	ret = s31_pcm_codec_enable(pcm);
++	if (ret) {
++		dev_err(pcm->dev, "ES8311 setup failed: %d\n", ret);
++		goto mute;
++	}
++
++	/* Recover a channel that had to be stopped by a controller reset. */
++	if (pcm->dma_in_reset) {
++		ret = regmap_clear_bits(pcm->clkrst, S31_PDMA_CTRL, PDMA_RESET);
++		if (ret)
++			goto mute;
++		pcm->dma_in_reset = false;
++		writel(DMA_REG_CLK_EN, pcm->dma + PDMA_MISC);
++		writel(0x2f000000, pcm->dma + PDMA_MEM_START);
++		writel(0x53ffffff, pcm->dma + PDMA_MEM_END);
++	}
++
++	/* AHB PDMA is exclusively mapped by this board driver. */
++	writel(DMA_CHANNEL_RESET, pcm->dma + PDMA_TX_CONF);
++	writel(DMA_EOF_ON_POP, pcm->dma + PDMA_TX_CONF);
++	writel(0, pcm->dma + PDMA_TX_ENA);
++	writel(DMA_TX_STATUS, pcm->dma + PDMA_TX_CLR);
++	writel(DMA_CHECK_OWNER, pcm->dma + PDMA_TX_CONF1);
++	writel(DMA_PERIPH_I2S0_TX0, pcm->dma + PDMA_TX_PERIPH);
++	s31_pcm_build_chain(pcm, count);
++	writel(pcm->desc_addr, pcm->dma + PDMA_TX_DESC);
++	writel(DMA_LINK_START, pcm->dma + PDMA_TX_LINK);
++	writel(readl(pcm->i2s + I2S_TX_CONF) | TX_START, pcm->i2s + I2S_TX_CONF);
++	gpiod_set_value_cansleep(pcm->amp, 1);
++
++	ret = readl_poll_timeout(pcm->dma + PDMA_TX_RAW, status,
++				 status & (DMA_TOTAL_EOF | DMA_DESC_ERR), 500,
++				 count * 1000 / (PCM_RATE * FRAME_BYTES / 1000) + 300000);
++	if (!ret && (status & DMA_DESC_ERR))
++		ret = -EIO;
++	if (!ret)
++		usleep_range(15000, 20000); /* drain the I2S FIFO */
++	gpiod_set_value_cansleep(pcm->amp, 0);
++	writel(readl(pcm->i2s + I2S_TX_CONF) & ~TX_START, pcm->i2s + I2S_TX_CONF);
++	writel(DMA_LINK_STOP, pcm->dma + PDMA_TX_LINK);
++	if (readl_poll_timeout(pcm->dma + PDMA_TX_LINK, link, link & DMA_LINK_PARK,
++			       10, 10000)) {
++		/* Hold the exclusive controller in reset if the channel won't park. */
++		regmap_set_bits(pcm->clkrst, S31_PDMA_CTRL, PDMA_RESET);
++		pcm->dma_in_reset = true;
++		if (!ret)
++			ret = -ETIMEDOUT;
++	}
++	if (ret)
++		dev_err(pcm->dev, "PCM transfer failed: %d (DMA raw=%#x link=%#x)\n",
++			ret, status, link);
++	else
++		dev_info(pcm->dev, "PCM done: %zu bytes, %u Hz S16_LE stereo, DMA raw=%#x\n",
++			 count, PCM_RATE, status);
++mute:
++	i2c_smbus_write_byte_data(pcm->codec, 0x31, 0x60);
++	i2c_smbus_write_byte_data(pcm->codec, 0x32, 0x00);
++clock_off:
++	regmap_clear_bits(pcm->clkrst, S31_I2S0_TX_CTRL, I2S0_TX_CLK_EN);
++	return ret;
++}
++
++static void s31_pcm_free(struct kref *ref)
++{
++	struct s31_pcm *pcm = container_of(ref, struct s31_pcm, refs);
++
++	kfree(pcm);
++}
++
++static void s31_pcm_put(void *data)
++{
++	struct s31_pcm *pcm = data;
++
++	kref_put(&pcm->refs, s31_pcm_free);
++}
++
++static int s31_pcm_open(struct inode *inode, struct file *file)
++{
++	struct s31_pcm *pcm = container_of(file->private_data, struct s31_pcm, misc);
++
++	kref_get(&pcm->refs);
++	file->private_data = pcm;
++	return nonseekable_open(inode, file);
++}
++
++static int s31_pcm_release(struct inode *inode, struct file *file)
++{
++	s31_pcm_put(file->private_data);
++	return 0;
++}
++
++static ssize_t s31_pcm_write(struct file *file, const char __user *buffer,
++			     size_t count, loff_t *pos)
++{
++	struct s31_pcm *pcm = file->private_data;
++	int ret;
++
++	if (!count)
++		return 0;
++	if (count > CLIP_BYTES || count % FRAME_BYTES)
++		return -EINVAL;
++	if (mutex_lock_interruptible(&pcm->lock))
++		return -ERESTARTSYS;
++	if (pcm->detached) {
++		ret = -ENODEV;
++		goto unlock;
++	}
++	if (copy_from_user(pcm->samples, buffer, count)) {
++		ret = -EFAULT;
++		goto unlock;
++	}
++	ret = s31_pcm_play(pcm, count);
++unlock:
++	mutex_unlock(&pcm->lock);
++	return ret ? ret : (ssize_t)count;
++}
++
++static const struct file_operations s31_pcm_fops = {
++	.owner = THIS_MODULE,
++	.open = s31_pcm_open,
++	.release = s31_pcm_release,
++	.write = s31_pcm_write,
++};
++
++static void s31_pcm_bus_off(void *data)
++{
++	struct s31_pcm *pcm = data;
++
++	regmap_update_bits(pcm->clkrst, S31_PDMA_CTRL, PDMA_CLK_EN | PDMA_RESET,
++			   PDMA_RESET);
++	regmap_clear_bits(pcm->clkrst, S31_I2S0_TX_CTRL, I2S0_TX_CLK_EN);
++	regmap_clear_bits(pcm->alive, S31_I2S0_PAD_CTRL, I2S0_PAD_MCLK_EN);
++}
++
++static int s31_pcm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct i2c_adapter *adapter;
++	struct device_node *bus;
++	struct reset_control *reset;
++	struct clk *clock;
++	struct s31_pcm *pcm;
++	int ret;
++
++	pcm = kzalloc(sizeof(*pcm), GFP_KERNEL);
++	if (!pcm)
++		return -ENOMEM;
++	kref_init(&pcm->refs);
++	ret = devm_add_action_or_reset(dev, s31_pcm_put, pcm);
++	if (ret)
++		return ret;
++	mutex_init(&pcm->lock);
++	pcm->dev = dev;
++
++	pcm->i2s = devm_platform_ioremap_resource_byname(pdev, "i2s");
++	if (IS_ERR(pcm->i2s))
++		return PTR_ERR(pcm->i2s);
++	pcm->dma = devm_platform_ioremap_resource_byname(pdev, "dma");
++	if (IS_ERR(pcm->dma))
++		return PTR_ERR(pcm->dma);
++
++	pcm->clkrst = syscon_regmap_lookup_by_phandle(dev->of_node, "esp,clkrst");
++	if (IS_ERR(pcm->clkrst))
++		return dev_err_probe(dev, PTR_ERR(pcm->clkrst), "clock syscon\n");
++	pcm->alive = syscon_regmap_lookup_by_phandle(dev->of_node, "esp,hp-alive");
++	if (IS_ERR(pcm->alive))
++		return dev_err_probe(dev, PTR_ERR(pcm->alive), "pad syscon\n");
++
++	pcm->amp = devm_gpiod_get(dev, "amp", GPIOD_OUT_LOW);
++	if (IS_ERR(pcm->amp))
++		return dev_err_probe(dev, PTR_ERR(pcm->amp), "amplifier enable\n");
++
++	bus = of_parse_phandle(dev->of_node, "esp,codec-bus", 0);
++	if (!bus)
++		return -EINVAL;
++	adapter = of_get_i2c_adapter_by_node(bus);
++	of_node_put(bus);
++	if (!adapter)
++		return dev_err_probe(dev, -EPROBE_DEFER, "codec I2C bus\n");
++	pcm->codec = devm_i2c_new_dummy_device(dev, adapter, 0x19);
++	i2c_put_adapter(adapter);
++	if (IS_ERR(pcm->codec))
++		return dev_err_probe(dev, PTR_ERR(pcm->codec), "ES8311 address\n");
++
++	clock = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clock))
++		return dev_err_probe(dev, PTR_ERR(clock), "I2S APB clock\n");
++	reset = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(reset))
++		return dev_err_probe(dev, PTR_ERR(reset), "I2S reset\n");
++	ret = reset_control_assert(reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "assert I2S reset\n");
++	udelay(2);
++	ret = reset_control_deassert(reset);
++	if (ret)
++		return dev_err_probe(dev, ret, "deassert I2S reset\n");
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++	pcm->descs = dmam_alloc_coherent(dev, sizeof(*pcm->descs) * DESC_COUNT,
++					 &pcm->desc_addr, GFP_KERNEL);
++	pcm->samples = dmam_alloc_coherent(dev, CLIP_BYTES, &pcm->sample_addr, GFP_KERNEL);
++	if (!pcm->descs || !pcm->samples)
++		return dev_err_probe(dev, -ENOMEM, "coherent PCM buffers\n");
++	if (pcm->desc_addr < 0x2f000000 ||
++	    pcm->desc_addr + sizeof(*pcm->descs) * DESC_COUNT - 1 > 0x53ffffff ||
++	    pcm->sample_addr < 0x2f000000 ||
++	    pcm->sample_addr + CLIP_BYTES - 1 > 0x53ffffff)
++		return dev_err_probe(dev, -ERANGE, "PCM DMA address outside AHB range\n");
++
++	ret = regmap_set_bits(pcm->clkrst, S31_PDMA_CTRL, PDMA_CLK_EN);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(dev, s31_pcm_bus_off, pcm);
++	if (ret)
++		return ret;
++	ret = regmap_set_bits(pcm->clkrst, S31_PDMA_CTRL, PDMA_RESET);
++	if (ret)
++		return ret;
++	ret = regmap_clear_bits(pcm->clkrst, S31_PDMA_CTRL, PDMA_RESET);
++	if (ret)
++		return ret;
++	writel(readl(pcm->dma + PDMA_MISC) | DMA_REG_CLK_EN, pcm->dma + PDMA_MISC);
++	writel(0x2f000000, pcm->dma + PDMA_MEM_START);
++	writel(0x53ffffff, pcm->dma + PDMA_MEM_END);
++
++	pcm->misc.minor = MISC_DYNAMIC_MINOR;
++	pcm->misc.name = "mosaico-pcm";
++	pcm->misc.fops = &s31_pcm_fops;
++	pcm->misc.parent = dev;
++	pcm->misc.mode = 0600;
++	platform_set_drvdata(pdev, pcm);
++	ret = misc_register(&pcm->misc);
++	if (ret)
++		return ret;
++	dev_info(dev, "16 kHz PCM speaker ready (DMA descriptors %pad, samples %pad)\n",
++		 &pcm->desc_addr, &pcm->sample_addr);
++	return 0;
++}
++
++static void s31_pcm_remove(struct platform_device *pdev)
++{
++	struct s31_pcm *pcm = platform_get_drvdata(pdev);
++
++	misc_deregister(&pcm->misc);
++	mutex_lock(&pcm->lock);
++	pcm->detached = true;
++	mutex_unlock(&pcm->lock);
++}
++
++static const struct of_device_id s31_pcm_of_match[] = {
++	{ .compatible = "esp,mosaico-v1.2-pcm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s31_pcm_of_match);
++
++static struct platform_driver s31_pcm_driver = {
++	.probe = s31_pcm_probe,
++	.remove = s31_pcm_remove,
++	.driver = {
++		.name = "esp32s31-mosaico-pcm",
++		.of_match_table = s31_pcm_of_match,
++	},
++};
++module_platform_driver(s31_pcm_driver);
++
++MODULE_DESCRIPTION("ESP-Mosaico V1.2 ES8311 speaker PCM playback");
++MODULE_LICENSE("GPL");

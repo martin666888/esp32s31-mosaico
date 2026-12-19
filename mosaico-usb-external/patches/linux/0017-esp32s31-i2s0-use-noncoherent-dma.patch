@@ -1,0 +1,12 @@
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31.dts b/arch/riscv/boot/dts/espressif/esp32s31.dts
+index 14dada0bd803c194228b382983ea01cdddba0e9f..be827debb140d7192341130de18c5fabf540c7eb 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31.dts
+@@ -257,6 +257,7 @@ i2s0: i2s@20387000 {
+ 			compatible = "esp,mosaico-v1.2-pcm";
+ 			reg = <0x20387000 0x1000>, <0x20343000 0x1000>;
+ 			reg-names = "i2s", "dma";
++			dma-noncoherent;
+ 			clocks = <&clk ESP_S31_CLK_I2S0_APB>;
+ 			resets = <&rst ESP_S31_RST_I2S0>;
+ 			esp,clkrst = <&sysctl>;

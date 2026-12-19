@@ -1,0 +1,267 @@
+mosaico: reduce camera preview capture and SPI overhead
+
+Reuse the DVP frame allocation between preview captures, keep the clocks
+on across short-frame retries, and keep the original snapshot read API.
+Use a bounded fast poll for SPI3 PIO status and allow larger pixel stripes.
+
+diff --git a/drivers/misc/esp32s31-mosaico-dvp.c b/drivers/misc/esp32s31-mosaico-dvp.c
+--- a/drivers/misc/esp32s31-mosaico-dvp.c
++++ b/drivers/misc/esp32s31-mosaico-dvp.c
+@@ -7,6 +7,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/fs.h>
+ #include <linux/io.h>
++#include <linux/ioctl.h>
+ #include <linux/iopoll.h>
+ #include <linux/kref.h>
+ #include <linux/mfd/syscon.h>
+@@ -86,6 +87,8 @@
+ #define DESC_RX_ERROR		BIT(28)
+ #define DESC_OWNER_DMA		BIT(31)
+ 
++/* Private ioctl shared with scripts/mosaico-camera-probe.c. */
++#define MOSAICO_CAMERA_REFRESH	_IO('M', 1)
+ #define CAMERA_FRAME_BYTES	(640 * 480 * 2)
+ #define DESC_PAYLOAD_BYTES	4032
+ #define CAMERA_DESC_COUNT	DIV_ROUND_UP(CAMERA_FRAME_BYTES, DESC_PAYLOAD_BYTES)
+@@ -114,6 +117,7 @@
+ struct s31_dvp_file {
+ 	struct s31_dvp *dvp;
+ 	void *pixels;
++	bool valid;
+ };
+ 
+ static void s31_dvp_free(struct kref *ref)
+@@ -207,25 +211,12 @@
+ 	writel(dvp->desc_addr, dvp->axi + AXI_RX_DESC);
+ }
+ 
+-static int s31_dvp_capture(struct s31_dvp *dvp, void *pixels)
+-{
+-	dma_addr_t frame_addr;
++static int s31_dvp_capture_attempt(struct s31_dvp *dvp, dma_addr_t frame_addr)
++{
+ 	u32 status, cam_status, link;
+ 	size_t total = 0;
+ 	int ret;
+ 
+-	frame_addr = dma_map_single(dvp->dev, pixels, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
+-	if (dma_mapping_error(dvp->dev, frame_addr))
+-		return -EIO;
+-	if (frame_addr < PSRAM_START || frame_addr > PSRAM_END - CAMERA_FRAME_BYTES + 1 ||
+-	    !IS_ALIGNED(frame_addr, 64)) {
+-		ret = -ERANGE;
+-		goto unmap;
+-	}
+-
+-	ret = s31_dvp_gate_on(dvp);
+-	if (ret)
+-		goto gate_off;
+ 	s31_dvp_setup(dvp, frame_addr);
+ 	writel(AXI_RX_START, dvp->axi + AXI_RX_LINK);
+ 	writel(CAM_EOF_ON_VSYNC | CAM_UPDATE, dvp->cam + CAM_CTRL);
+@@ -265,13 +256,39 @@
+ 	if (total != CAMERA_FRAME_BYTES)
+ 		ret = -ENODATA;
+ report:
+-	if (ret)
+-		dev_warn(dvp->dev, "capture failed: %d (bytes=%zu axi=%#x cam=%#x link=%#x)\n",
+-			 ret, total, status, cam_status, link);
+-	else
+-		dev_info(dvp->dev, "captured %zu bytes, 640x480 UYVY (AXI raw=%#x)\n",
+-			 total, status);
+-gate_off:
++	if (ret && ret != -ENODATA)
++		dev_warn_ratelimited(dvp->dev,
++				     "capture failed: %d (bytes=%zu axi=%#x cam=%#x link=%#x)\n",
++				     ret, total, status, cam_status, link);
++	return ret;
++}
++
++static int s31_dvp_capture(struct s31_dvp *dvp, void *pixels)
++{
++	dma_addr_t frame_addr;
++	int ret;
++
++	frame_addr = dma_map_single(dvp->dev, pixels, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
++	if (dma_mapping_error(dvp->dev, frame_addr))
++		return -EIO;
++	if (frame_addr < PSRAM_START || frame_addr > PSRAM_END - CAMERA_FRAME_BYTES + 1 ||
++	    !IS_ALIGNED(frame_addr, 64)) {
++		ret = -ERANGE;
++		goto unmap;
++	}
++
++	ret = s31_dvp_gate_on(dvp);
++	if (!ret) {
++		/* The first attempt can start midway through the sensor's frame. */
++		for (unsigned int attempt = 0; attempt < 3; attempt++) {
++			ret = s31_dvp_capture_attempt(dvp, frame_addr);
++			if (ret != -ENODATA)
++				break;
++		}
++		if (ret == -ENODATA)
++			dev_warn_ratelimited(dvp->dev, "no complete frame after three attempts\n");
++	}
++	/* Also resets the exclusive AXI engine if it failed to park. */
+ 	s31_dvp_gate_off(dvp);
+ unmap:
+ 	dma_unmap_single(dvp->dev, frame_addr, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
+@@ -303,20 +320,18 @@
+ 	if (!frame->pixels)
+ 		goto free_frame;
+ 
+-	/* An open near a frame boundary can produce a short first frame. */
+-	for (unsigned int attempt = 0; attempt < 3; attempt++) {
+-		ret = s31_dvp_capture(dvp, frame->pixels);
+-		if (ret != -ENODATA)
+-			break;
+-	}
++	ret = s31_dvp_capture(dvp, frame->pixels);
+ 	if (ret)
+ 		goto free_pixels;
++	frame->valid = true;
+ 	dvp->busy = true;
+ 	kref_get(&dvp->ref);
+ 	frame->dvp = dvp;
+ 	file->private_data = frame;
+ 	mutex_unlock(&dvp->lock);
+-	return nonseekable_open(inode, file);
++	/* Allow pread() for preview without changing the sequential read offset. */
++	file->f_mode &= ~(FMODE_LSEEK | FMODE_PWRITE);
++	return 0;
+ 
+ free_pixels:
+ 	free_pages_exact(frame->pixels, CAMERA_FRAME_BYTES);
+@@ -331,8 +346,34 @@
+ 			    size_t count, loff_t *pos)
+ {
+ 	struct s31_dvp_file *frame = file->private_data;
+-
+-	return simple_read_from_buffer(buffer, count, pos, frame->pixels, CAMERA_FRAME_BYTES);
++	struct s31_dvp *dvp = frame->dvp;
++	ssize_t ret = -ENODATA;
++
++	if (mutex_lock_interruptible(&dvp->lock))
++		return -ERESTARTSYS;
++	if (frame->valid)
++		ret = simple_read_from_buffer(buffer, count, pos, frame->pixels,
++					      CAMERA_FRAME_BYTES);
++	mutex_unlock(&dvp->lock);
++	return ret;
++}
++
++static long s31_dvp_ioctl(struct file *file, unsigned int command, unsigned long arg)
++{
++	struct s31_dvp_file *frame = file->private_data;
++	struct s31_dvp *dvp = frame->dvp;
++	int ret = -ENODEV;
++
++	if (command != MOSAICO_CAMERA_REFRESH)
++		return -ENOTTY;
++	if (mutex_lock_interruptible(&dvp->lock))
++		return -ERESTARTSYS;
++	if (!dvp->detached) {
++		ret = s31_dvp_capture(dvp, frame->pixels);
++		frame->valid = !ret;
++	}
++	mutex_unlock(&dvp->lock);
++	return ret;
+ }
+ 
+ static int s31_dvp_release(struct inode *inode, struct file *file)
+@@ -353,6 +394,7 @@
+ 	.owner = THIS_MODULE,
+ 	.open = s31_dvp_open,
+ 	.read = s31_dvp_read,
++	.unlocked_ioctl = s31_dvp_ioctl,
+ 	.release = s31_dvp_release,
+ };
+ 
+diff --git a/drivers/spi/spi-esp32s31.c b/drivers/spi/spi-esp32s31.c
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -127,6 +127,7 @@
+                                      ESP32S31_SPI_PIO_ERROR_MASK)
+ #define ESP32S31_SPI_POLL_US         1
+ #define ESP32S31_SPI3_FAST_POLL_US   750
++#define ESP32S31_SPI3_STATUS_POLL_US 16
+ #define ESP32S31_SPI_TIMEOUT_US      10000
+ 
+ /*
+@@ -191,6 +192,14 @@
+ 		return -EBUSY;
+ 
+ 	writel(cmd | ESP32S31_SPI_CMD_UPDATE, es->base + ESP32S31_SPI_CMD);
++
++	/* These status bits usually cross the clock domain within a few µs. */
++	if (es->is_spi3 &&
++	    !readl_poll_timeout_atomic(es->base + ESP32S31_SPI_CMD, cmd,
++				       !(cmd & ESP32S31_SPI_CMD_UPDATE),
++				       ESP32S31_SPI_POLL_US,
++				       ESP32S31_SPI3_STATUS_POLL_US))
++		return 0;
+ 
+ 	return readl_poll_timeout(es->base + ESP32S31_SPI_CMD, cmd,
+ 				  !(cmd & ESP32S31_SPI_CMD_UPDATE),
+@@ -325,6 +334,22 @@
+ 	}
+ }
+ 
++static int esp32s31_spi_poll_status(struct esp32s31_spi *es, bool pending, u32 *raw)
++{
++	const void __iomem *reg = es->base + ESP32S31_SPI_DMA_INT_RAW;
++
++	if (es->is_spi3 &&
++	    !readl_poll_timeout_atomic(reg, *raw,
++				       !!(*raw & ESP32S31_SPI_PIO_STATUS_MASK) == pending,
++				       ESP32S31_SPI_POLL_US,
++				       ESP32S31_SPI3_STATUS_POLL_US))
++		return 0;
++
++	return readl_poll_timeout(reg, *raw,
++				  !!(*raw & ESP32S31_SPI_PIO_STATUS_MASK) == pending,
++				  ESP32S31_SPI_POLL_US, ESP32S31_SPI_TIMEOUT_US);
++}
++
+ /*
+  * 阶段二：重复的寄存器操作在这里收口。
+  * 调用者必须已装入数据并等待 UPDATE 完成；此函数不负责片选或引脚。
+@@ -343,11 +368,7 @@
+ 	/* 先清旧状态，保证后面看到的是本笔传输产生的完成/错误。 */
+ 	writel(ESP32S31_SPI_PIO_STATUS_MASK,
+ 	       es->base + ESP32S31_SPI_DMA_INT_CLR);
+-	ret = readl_poll_timeout(es->base + ESP32S31_SPI_DMA_INT_RAW,
+-				 status,
+-				 !(status & ESP32S31_SPI_PIO_STATUS_MASK),
+-				 ESP32S31_SPI_POLL_US,
+-				 ESP32S31_SPI_TIMEOUT_US);
++	ret = esp32s31_spi_poll_status(es, false, &status);
+ 	if (ret) {
+ 		dev_err(es->dev, "PIO status did not clear: RAW=0x%08x\n",
+ 			status);
+@@ -366,11 +387,7 @@
+ 	}
+ 
+ 	/* RAW 状态跨时钟域更新；同样用有超时的轮询等待。 */
+-	ret = readl_poll_timeout(es->base + ESP32S31_SPI_DMA_INT_RAW,
+-				 status,
+-				 status & ESP32S31_SPI_PIO_STATUS_MASK,
+-				 ESP32S31_SPI_POLL_US,
+-				 ESP32S31_SPI_TIMEOUT_US);
++	ret = esp32s31_spi_poll_status(es, true, &status);
+ 	if (ret) {
+ 		dev_err(es->dev, "PIO completion missing: RAW=0x%08x\n",
+ 			status);
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -11,7 +11,7 @@
+     };
+     chosen {
+         stdout-path = "serial0:115200n8";
+-        bootargs = "earlycon=sbi console=ttyS0 root=mtd:rootfs rootfstype=cramfs ro swiotlb=128 g_ncm.qmult=1";
++        bootargs = "earlycon=sbi console=ttyS0 root=mtd:rootfs rootfstype=cramfs ro swiotlb=128 spidev.bufsiz=16384 g_ncm.qmult=1";
+     };
+ };
+ &emac { status = "disabled"; };

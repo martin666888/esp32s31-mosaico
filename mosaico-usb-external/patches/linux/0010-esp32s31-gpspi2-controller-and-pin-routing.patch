@@ -1,0 +1,434 @@
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+index a0a3797b1360d83fa5c0f09dd45740d92aecd51a..5e1b1f5272c11f4c1ef641fe42af8d6774d8238d 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -3,6 +3,9 @@
+ 
+ / {
+     model = "Espressif ESP-Mosaico V1.2 (USB NCM SSH)";
++    aliases {
++        spi2 = &spi2;
++    };
+     chosen {
+         stdout-path = "serial0:115200n8";
+         bootargs = "earlycon=sbi console=ttyS0 root=mtd:rootfs rootfstype=cramfs ro swiotlb=128 g_ncm.qmult=1";
+@@ -15,6 +18,29 @@ &usb {
+     dr_mode = "peripheral";
+ };
+ &usb_phy { status = "okay"; };
++
++/* 阶段三：H2 的 11/9 脚输出 SCK/MOSI，片选使用 H2 的 7 脚。 */
++&espfunc {
++    spi2_test_pins: spi2-test-pins {
++        pinmux = <ESP_PINMUX(15, ESP_FUNC_S31_SPI2_SCK_ID)>,
++                 <ESP_PINMUX(16, ESP_FUNC_S31_SPI2_MOSI_ID)>;
++        bias-disable;
++        drive-push-pull;
++        drive-strength = <5>;
++        output-enable;
++    };
++};
++
+ &spi2 {
+     status = "okay";
++    pinctrl-names = "default";
++    pinctrl-0 = <&spi2_test_pins>;
++    cs-gpios = <&gpio 17 GPIO_ACTIVE_LOW>;
++
++    /* 临时测试端点，通过 driver_override 手动绑定 spidev。 */
++    spi-test@0 {
++        compatible = "esp,mosaico-spi-test";
++        reg = <0>;
++        spi-max-frequency = <1000000>;
++    };
+ };
+diff --git a/drivers/pinctrl/espressif/pinctrl-esp-core.c b/drivers/pinctrl/espressif/pinctrl-esp-core.c
+index 50a8acf3128786b5d14cddfada0f3957aebba61d..d573586b475060bc7c965ffec955f5970d22d844 100644
+--- a/drivers/pinctrl/espressif/pinctrl-esp-core.c
++++ b/drivers/pinctrl/espressif/pinctrl-esp-core.c
+@@ -619,6 +619,7 @@ static int esp_pinconf_set(struct pinctrl_dev *pctldev,
+ 	const struct esp_mux_layer *layers = esp_layers_for(epctl, pin);
+ 	unsigned int i;
+ 	int drv;
++	int ret;
+ 
+ 	if (pin >= epctl->soc->pin_count)
+ 		return -EINVAL;
+@@ -659,6 +660,13 @@ static int esp_pinconf_set(struct pinctrl_dev *pctldev,
+ 			}
+ 			esp_layer_write(epctl, &layers[ESP_FIELD_DRIVE], pin, drv);
+ 			break;
++		case PIN_CONFIG_OUTPUT_ENABLE:
++			if (!epctl->soc->set_output_enable)
++				return -ENOTSUPP;
++			ret = epctl->soc->set_output_enable(epctl, pin, !!arg);
++			if (ret)
++				return ret;
++			break;
+ 		default:
+ 			return -ENOTSUPP;
+ 		}
+diff --git a/drivers/pinctrl/espressif/pinctrl-esp.h b/drivers/pinctrl/espressif/pinctrl-esp.h
+index f4b9842ec27fef44fc3edb68a10cacec9de1d715..9b28c22560de1ed144f91f83a865d828c8ab1630 100644
+--- a/drivers/pinctrl/espressif/pinctrl-esp.h
++++ b/drivers/pinctrl/espressif/pinctrl-esp.h
+@@ -149,6 +149,9 @@ struct esp_pinctrl_soc {
+ 	int  (*matrix_set_in)(struct esp_pinctrl *epctl, u32 gpio, u32 signal);
+ 	int  (*matrix_set_out)(struct esp_pinctrl *epctl, u32 gpio, u32 signal);
+ 
++	int  (*set_output_enable)(struct esp_pinctrl *epctl,
++				 unsigned int pin, bool enable);
++
+ 	/*
+ 	 * Take a pad to simple GPIO for gpiolib. Optional: without it the core
+ 	 * selects mux mode 0, which is what a SoC whose pad reaches GPIO
+diff --git a/drivers/pinctrl/espressif/pinctrl-esp32s31.c b/drivers/pinctrl/espressif/pinctrl-esp32s31.c
+index b377b428f6962e4f17ad6bc9e76beab24a76ae2c..7933e8e2f3b9a463c1e4541647b1d2bce16df6d1 100644
+--- a/drivers/pinctrl/espressif/pinctrl-esp32s31.c
++++ b/drivers/pinctrl/espressif/pinctrl-esp32s31.c
+@@ -69,6 +69,14 @@
+ #define S31_USB_PHY0_DM_GPIO		33
+ #define S31_USB_PHY0_DP_GPIO		34
+ 
++#define S31_MATRIX_OUT_OE_SEL       BIT(10)
++#define S31_MATRIX_OUT_OE_INV       BIT(11)
++
++#define S31_GPIO_ENABLE_W1TS        0x38
++#define S31_GPIO_ENABLE_W1TC        0x3c
++#define S31_GPIO_ENABLE1_W1TS       0x44
++#define S31_GPIO_ENABLE1_W1TC       0x48
++
+ /*
+  * Only user-available pins are registered with pinctrl. GPIO 26-32 (flash),
+  * 29 (reserved), 41 (reserved) and 62 (reserved) are omitted.
+@@ -206,6 +214,16 @@ static const struct esp_pin_function esp32s31_functions[] = {
+ 				       GMII_MDC_PAD_OUT_IDX },
+ 	[ESP_FUNC_S31_GMII_MDIO_ID] = { GPIO_FUNC_GPIO, GMII_MDI_PAD_IN_IDX,
+ 					GMII_MDO_PAD_OUT_IDX },
++	[ESP_FUNC_S31_SPI2_SCK_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = SPI2_CK_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_SPI2_MOSI_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = SPI2_D_PAD_OUT_IDX,
++	},
+ };
+ 
+ static int esp_s31_matrix_set_in(struct esp_pinctrl *epctl, u32 gpio, u32 signal)
+@@ -245,6 +263,46 @@ static int esp_s31_gpio_request(struct esp_pinctrl *epctl, unsigned int pin)
+ 	return esp_s31_matrix_set_out(epctl, pin, SIG_GPIO_OUT_IDX);
+ }
+ 
++static int esp_s31_set_output_enable(struct esp_pinctrl *epctl,
++				    unsigned int pin, bool enable)
++{
++	u32 enable_reg;
++	u32 mask;
++
++	if (pin >= epctl->soc->pin_count)
++		return -EINVAL;
++
++	if (!epctl->regs[ESP_REGMAP_MATRIX])
++		return -ENODEV;
++
++	mask = BIT(pin % 32);
++
++	if (pin < 32)
++		enable_reg = enable ? S31_GPIO_ENABLE_W1TS :
++				      S31_GPIO_ENABLE_W1TC;
++	else
++		enable_reg = enable ? S31_GPIO_ENABLE1_W1TS :
++				      S31_GPIO_ENABLE1_W1TC;
++
++	/*
++	 * 先关闭输出，再切换使能来源。
++	 * 不修改 OUT_SEL，因此数据仍来自已经选定的 SPI 信号。
++	 */
++	esp_region_write(epctl, ESP_REGMAP_MATRIX,
++			 pin < 32 ? S31_GPIO_ENABLE_W1TC :
++				    S31_GPIO_ENABLE1_W1TC,
++			 mask);
++
++	esp_region_update(epctl, ESP_REGMAP_MATRIX,
++			  S31_MATRIX_OUT_SEL_CFG_OFFSET + pin * 4,
++			  S31_MATRIX_OUT_OE_SEL | S31_MATRIX_OUT_OE_INV,
++			  S31_MATRIX_OUT_OE_SEL);
++
++	esp_region_write(epctl, ESP_REGMAP_MATRIX, enable_reg, mask);
++
++	return 0;
++}
++
+ const struct esp_pinctrl_soc esp32s31_soc = {
+ 	.name		= "esp32s31",
+ 	.pins		= esp32s31_pins,
+@@ -262,4 +320,5 @@ const struct esp_pinctrl_soc esp32s31_soc = {
+ 	.matrix_set_in	= esp_s31_matrix_set_in,
+ 	.matrix_set_out	= esp_s31_matrix_set_out,
+ 	.gpio_request	= esp_s31_gpio_request,
++	.set_output_enable = esp_s31_set_output_enable,
+ };
+diff --git a/drivers/spi/spi-esp32s31.c b/drivers/spi/spi-esp32s31.c
+index bc369eda39fab68f25181c6096ae251d21aef3b2..68ca1b96e58fceb89c269050b36d19b9ae92d30e 100644
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -2,8 +2,8 @@
+ /*
+  * Espressif ESP32-S31 GPSPI2 controller driver.
+  *
+- * Learning stages one and two:
+- * MMIO, clocks, reset and a polling-based single-byte PIO self-test.
++ * Learning stages one through three:
++ * MMIO, clocks, reset and a polling-based single-byte SPI controller.
+  *
+  * Copyright (C) 2026 Espressif Systems (Shanghai) CO LTD
+  */
+@@ -13,7 +13,8 @@
+  * CORE 工作时钟 -> 解除复位 -> CMD 只读检查。
+  * 阶段二追加：Mode 0、目标 SCK 1 MHz、单线 MSB first，装入 0x96，
+  * UPDATE -> USR -> 有超时地等待结束，并核对完成/FIFO 错误状态。
+- * 当前在 probe 中执行一次控制器自检；尚未注册 spi_controller 或路由引脚。
++ * 阶段三：在 transfer_one 中发送上层传入的字节，probe 只初始化和注册。
++ * SCK/MOSI 由板级 pinctrl 路由，GPIO CS 交由 SPI 核心管理。
+  * 控制器完成标志不能代替引脚波形、从设备接收和屏幕功能验证。
+  */
+ /*
+@@ -46,6 +47,7 @@
+ #include <linux/bits.h>
+ #include <linux/iopoll.h>
+ #include <linux/bitfield.h>
++#include <linux/spi/spi.h>
+ 
+ /*
+  * 阶段一：SPI 自身 CMD 寄存器偏移，依据 ESP-IDF 的 SPI_CMD_REG；
+@@ -72,6 +74,8 @@
+  * 用于发现配置不一致；不表示已经产生 20 MHz SCK。
+  */
+ #define ESP32S31_SPI_CORE_RATE	20000000UL
++#define ESP32S31_SPI_TEST_SPEED_HZ  1000000U
++#define ESP32S31_SPI_CS_DIS_MASK    GENMASK(5, 0)
+ 
+ #define ESP32S31_SPI_CLOCK_REG         0x0c
+ #define ESP32S31_SPI_CLKCNT_L          GENMASK(5, 0)
+@@ -146,6 +150,8 @@ struct esp32s31_spi {
+ 	 * 阶段一：独占复位句柄，防止其他消费者同时接管同一复位线。
+ 	 */
+ 	struct reset_control *rst;
++	/* 阶段三：硬件传输失败后停机，重新绑定或重启后再初始化。 */
++	bool faulted;
+ };
+ 
+ static int esp32s31_spi_wait_idle(struct esp32s31_spi *es)
+@@ -375,6 +381,117 @@ static void esp32s31_spi_power_off(void *data)
+ 	clk_disable_unprepare(es->bus_clk);
+ }
+ 
++static void esp32s31_spi_config_gpio_cs(struct esp32s31_spi *es)
++{
++	u32 val;
++
++	/* 阶段三：禁用六路原生 CS，实际 GPIO CS 由 SPI 核心控制。 */
++	val = readl(es->base + ESP32S31_SPI_MISC_REG);
++	val |= ESP32S31_SPI_CS_DIS_MASK;
++	writel(val, es->base + ESP32S31_SPI_MISC_REG);
++}
++
++static size_t esp32s31_spi_max_size(struct spi_device *spi)
++{
++	return 1;
++}
++
++static int esp32s31_spi_setup(struct spi_device *spi)
++{
++	if (spi->mode & ~SPI_NO_RX)
++		return -EINVAL;
++	if (spi->bits_per_word != 8 ||
++	    spi->max_speed_hz != ESP32S31_SPI_TEST_SPEED_HZ)
++		return -EINVAL;
++	if (!spi_get_csgpiod(spi, 0))
++		return -EINVAL;
++
++	return 0;
++}
++
++static int esp32s31_spi_prepare_message(struct spi_controller *ctlr,
++				       struct spi_message *message)
++{
++	struct esp32s31_spi *es = spi_controller_get_devdata(ctlr);
++	struct spi_transfer *transfer;
++
++	if (es->faulted)
++		return -EIO;
++	if (message->frame_length != 1)
++		return -EMSGSIZE;
++
++	/* 阶段三：在片选有效前拒绝未实现的传输类型。 */
++	list_for_each_entry(transfer, &message->transfers, transfer_list) {
++		if (transfer->len != 1)
++			return -EMSGSIZE;
++		if (!transfer->tx_buf || transfer->rx_buf ||
++		    transfer->bits_per_word != 8 ||
++		    transfer->speed_hz != ESP32S31_SPI_TEST_SPEED_HZ ||
++		    transfer->tx_nbits != SPI_NBITS_SINGLE)
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int esp32s31_spi_transfer_one(struct spi_controller *ctlr,
++				    struct spi_device *spi,
++				    struct spi_transfer *transfer)
++{
++	struct esp32s31_spi *es = spi_controller_get_devdata(ctlr);
++	const u8 *tx = transfer->tx_buf;
++	int ret;
++
++	if (es->faulted)
++		return -EIO;
++	if (transfer->len != 1)
++		return -EMSGSIZE;
++	if (!tx || transfer->rx_buf || transfer->bits_per_word != 8 ||
++	    transfer->speed_hz != ESP32S31_SPI_TEST_SPEED_HZ ||
++	    transfer->tx_nbits != SPI_NBITS_SINGLE)
++		return -EINVAL;
++
++	ret = esp32s31_spi_wait_idle(es);
++	if (ret)
++		return ret;
++
++	esp32s31_spi_config_pio(es);
++	esp32s31_spi_set_mode0(es);
++	esp32s31_spi_set_clock_1mhz(es);
++	esp32s31_spi_config_tx_phase(es);
++	esp32s31_spi_config_tx_format(es);
++	esp32s31_spi_config_gpio_cs(es);
++	esp32s31_spi_prepare_byte(es, tx[0]);
++
++	ret = esp32s31_spi_apply_config(es);
++	if (ret)
++		return ret;
++
++	ret = esp32s31_spi_start_transfer(es);
++	if (ret)
++		return ret;
++
++	transfer->effective_speed_hz = ESP32S31_SPI_TEST_SPEED_HZ;
++
++	/* 同步轮询已结束，返回 0；不再通知异步 transfer completion。 */
++	return 0;
++}
++
++static void esp32s31_spi_handle_err(struct spi_controller *ctlr,
++				   struct spi_message *message)
++{
++	struct esp32s31_spi *es = spi_controller_get_devdata(ctlr);
++	int ret;
++
++	es->faulted = true;
++	ret = reset_control_assert(es->rst);
++	if (ret)
++		dev_err(es->dev, "failed to stop controller: %d\n", ret);
++
++	dev_err(es->dev,
++		"transfer failed; reinitialize controller before retry\n");
++}
++
+ /*
+  * 阶段一：设备树匹配成功后，platform 总线传入 pdev 并调用这里。
+  * 先取得全部句柄，再逐步启用硬件；每条失败路径只撤销已完成的动作。
+@@ -386,8 +503,8 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 	 */
+ 	struct device *dev = &pdev->dev;
+ 	struct esp32s31_spi *es;
++	struct spi_controller *ctlr;
+ 	unsigned long rate;
+-	u32 cmd;
+ 	int ret;
+ 
+ 	/*
+@@ -508,23 +625,36 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 	esp32s31_spi_set_clock_1mhz(es);
+ 	esp32s31_spi_config_tx_phase(es);
+ 	esp32s31_spi_config_tx_format(es);
+-	esp32s31_spi_prepare_byte(es, 0x96);
++	esp32s31_spi_config_gpio_cs(es);
+ 
+ 	ret = esp32s31_spi_apply_config(es);
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to apply config\n");
+ 
+-	/* 阶段二：在 probe 中暂做一次单字节自检，后续迁入 SPI 回调。 */
+-	ret = esp32s31_spi_start_transfer(es);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "PIO test transaction failed\n");
++	/*
++	 * 阶段三：硬件初始化完成后再分配 controller。登记托管注销动作后，
++	 * 解绑顺序为注销 SPI 总线 -> 释放 controller -> 复位并关闭时钟。
++	 */
++	ctlr = devm_spi_alloc_host(dev, 0);
++	if (!ctlr)
++		return -ENOMEM;
+ 
+-	/* 阶段二：只报告控制器完成，不声明引脚波形或从设备已验证。 */
+-	cmd = readl(es->base + ESP32S31_SPI_CMD);
+-	dev_info(dev,
+-		 "PIO test completed: data=0x96, bytes=1, target_sck=1000000 Hz, "
+-		 "CMD=0x%08x, RAW=0x%08x\n",
+-		 cmd, readl(es->base + ESP32S31_SPI_DMA_INT_RAW));
++	spi_controller_set_devdata(ctlr, es);
++	ctlr->dev.of_node = dev->of_node;
++	ctlr->bus_num = -1;
++	ctlr->num_chipselect = 1;
++	ctlr->mode_bits = 0;
++	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
++	ctlr->min_speed_hz = ESP32S31_SPI_TEST_SPEED_HZ;
++	ctlr->max_speed_hz = ESP32S31_SPI_TEST_SPEED_HZ;
++	ctlr->flags = SPI_CONTROLLER_NO_RX;
++	ctlr->use_gpio_descriptors = true;
++	ctlr->max_transfer_size = esp32s31_spi_max_size;
++	ctlr->max_message_size = esp32s31_spi_max_size;
++	ctlr->setup = esp32s31_spi_setup;
++	ctlr->prepare_message = esp32s31_spi_prepare_message;
++	ctlr->transfer_one = esp32s31_spi_transfer_one;
++	ctlr->handle_err = esp32s31_spi_handle_err;
+ 
+ 	/*
+ 	 * 阶段一：把私有数据指针关联到设备；其他拿到 pdev 的路径以后
+@@ -532,12 +662,15 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 	 */
+ 	platform_set_drvdata(pdev, es);
+ 
+-	/*
+-	 * 保留阶段一初始化日志；现在只有阶段二 PIO 自检成功才到达这里。
+-	 * core/target_sck 是计算或配置值，尚未实测外部 SPI 波形。
+-	 */
+-	dev_info(dev, "hardware init ready: core=%lu Hz, CMD=0x%08x\n",
+-		 rate, cmd);
++	ret = devm_spi_register_controller(dev, ctlr);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "failed to register SPI controller\n");
++
++	dev_info(dev,
++		 "SPI controller registered: bus=%d, core=%lu Hz, "
++		 "mode=0, target_sck=%u Hz, single-byte TX\n",
++		 ctlr->bus_num, rate, ESP32S31_SPI_TEST_SPEED_HZ);
+ 
+ 	return 0;
+ 
+diff --git a/include/dt-bindings/pinctrl/esp32s31-iomux.h b/include/dt-bindings/pinctrl/esp32s31-iomux.h
+index 7e2f82a262970976b9be7d9eeec5fd87de870daa..f947f63da6b4658aa157f4e4f302c796e903c6f7 100644
+--- a/include/dt-bindings/pinctrl/esp32s31-iomux.h
++++ b/include/dt-bindings/pinctrl/esp32s31-iomux.h
+@@ -559,4 +559,7 @@
+ #define ESP_FUNC_S31_GMII_MDC_ID			5
+ #define ESP_FUNC_S31_GMII_MDIO_ID			6
+ 
++#define ESP_FUNC_S31_SPI2_SCK_ID       7
++#define ESP_FUNC_S31_SPI2_MOSI_ID      8
++
+ #endif /* ESP32S31_IOMUX_H */

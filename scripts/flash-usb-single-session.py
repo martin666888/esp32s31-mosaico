@@ -1,22 +1,19 @@
-import hashlib
 import json
-import pathlib
+
+from device_options import ROOT, finish_preflight, flash_options, staged_candidate, verify_backup, verify_image
+
+args = flash_options()
+root = ROOT
+verify_backup(args)
+plan, images, manifest = staged_candidate(args)
+image = images / "s31_full_flash.bin"
+verify_image(image, args.candidate_sha256)
+if (root / "logs/build-usb.status").read_text().strip() != "complete":
+    raise SystemExit("The USB build is incomplete")
+finish_preflight(args)
 
 from esptool import cmds
 from esptool.targets.esp32s31 import ESP32S31ROM
-
-root = pathlib.Path('/userdata/esp32s31')
-backup_dir = root / 'backups/mosaico-v1.2-20261019'
-backup = backup_dir / 'factory-nor.bin'
-images = root / 'checks/usb-candidate-2f5898b7'
-image = images / 's31_full_flash.bin'
-manifest = json.loads((images / 'usb-image-manifest.json').read_text())
-assert (backup_dir / 'backup.status').read_text().strip() == 'verified'
-assert backup.stat().st_size == 16777216
-assert hashlib.sha256(backup.read_bytes()).hexdigest() == 'fc4aa95dd3483e68d2cf06729e72eba7d906fdffd81de06dc5ae767b66fc9a83'
-assert hashlib.sha256(image.read_bytes()).hexdigest() == manifest['s31_full_flash.bin']['sha256']
-assert image.stat().st_size <= 16777216
-assert (root / 'logs/build-usb.status').read_text().strip() == 'complete'
 
 
 def stage(name):
@@ -25,7 +22,7 @@ def stage(name):
 
 
 stage('connecting')
-esp = ESP32S31ROM('/dev/serial/by-id/usb-Espressif_ESP32-S31_1c:29:04:d0:a4:18-if00', baud=115200)
+esp = ESP32S31ROM(args.port, baud=115200)
 try:
     esp.connect(mode='no-reset')
     print(esp.get_chip_description(), flush=True)

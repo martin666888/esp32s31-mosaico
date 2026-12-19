@@ -12,6 +12,7 @@
 !/python-packages.lock.txt
 !/docs/
 !/scripts/
+!/apps/
 !/official-patches/
 !/mosaico-external/
 !/mosaico-usb-external/

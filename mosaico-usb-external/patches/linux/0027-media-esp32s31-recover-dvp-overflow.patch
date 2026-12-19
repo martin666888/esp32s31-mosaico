@@ -1,0 +1,146 @@
+media: esp32s31: rearm DVP after receive FIFO overflow
+
+Stop camera sampling in the DMA completion IRQ and give the DMA chain
+a larger tail for bytes outside the frame. Drop and rearm after an
+overflow when the RX link is confirmed parked.
+
+diff --git a/drivers/misc/esp32s31-mosaico-dvp.c b/drivers/misc/esp32s31-mosaico-dvp.c
+--- a/drivers/misc/esp32s31-mosaico-dvp.c
++++ b/drivers/misc/esp32s31-mosaico-dvp.c
+@@ -90,10 +90,11 @@
+ #define CAMERA_FRAME_BYTES	(640 * 480 * 2)
+ #define DESC_PAYLOAD_BYTES	4032
+ #define CAMERA_DESC_COUNT	DIV_ROUND_UP(CAMERA_FRAME_BYTES, DESC_PAYLOAD_BYTES)
+-#define CAMERA_TAIL_BYTES	64
++#define CAMERA_DMA_ALIGN	64
++#define CAMERA_TAIL_BYTES	1024
+ #define CAMERA_CAPTURE_TIMEOUT_US	800000
+ #define CAMERA_IRQ_WAIT_MS	90
+-#define CAMERA_SHORT_LIMIT	8
++#define CAMERA_BAD_FRAME_LIMIT	8
+ 
+ struct s31_dvp_desc {
+ 	__le32 control;
+@@ -103,7 +104,7 @@
+ };
+ 
+ #define CAMERA_TAIL_OFFSET	ALIGN((CAMERA_DESC_COUNT + 1) * sizeof(struct s31_dvp_desc), \
+-				      CAMERA_TAIL_BYTES)
++				      CAMERA_DMA_ALIGN)
+ 
+ struct s31_dvp {
+ 	struct device *dev;
+@@ -247,6 +248,12 @@
+ 	writel(dvp->desc_addr, dvp->axi + AXI_RX_DESC);
+ }
+ 
++static void s31_dvp_stop_camera(struct s31_dvp *dvp)
++{
++	writel(CAM_INVERT_VSYNC, dvp->cam + CAM_CTRL1);
++	writel(CAM_EOF_ON_VSYNC | CAM_UPDATE, dvp->cam + CAM_CTRL);
++}
++
+ static irqreturn_t s31_dvp_frame_irq(int irq, void *data)
+ {
+ 	struct s31_dvp *dvp = data;
+@@ -256,6 +263,8 @@
+ 		return IRQ_NONE;
+ 
+ 	writel(0, dvp->axi + AXI_RX_ENA);
++	/* Stop sampling before the worker is scheduled to recycle the DMA buffer. */
++	s31_dvp_stop_camera(dvp);
+ 	WRITE_ONCE(dvp->irq_armed, false);
+ 	complete(&dvp->frame_end);
+ 	return IRQ_HANDLED;
+@@ -295,8 +304,7 @@
+ 	ret = readl_poll_timeout(dvp->axi + AXI_RX_RAW, status,
+ 				 status & AXI_RX_FRAME_EVENTS, 200, timeout);
+ 	cam_status = readl(dvp->cam + CAM_INT_RAW);
+-	writel(CAM_INVERT_VSYNC, dvp->cam + CAM_CTRL1);
+-	writel(CAM_EOF_ON_VSYNC | CAM_UPDATE, dvp->cam + CAM_CTRL);
++	s31_dvp_stop_camera(dvp);
+ 	writel(AXI_RX_STOP, dvp->axi + AXI_RX_LINK);
+ 	if (readl_poll_timeout(dvp->axi + AXI_RX_LINK, link, link & AXI_RX_PARKED,
+ 			       10, 10000)) {
+@@ -306,8 +314,12 @@
+ 	}
+ 	if (ret)
+ 		goto report;
+-	if (status & (AXI_RX_ERR_EOF | AXI_RX_DESC_ERR) || cam_status & CAM_OVERFLOW) {
++	if (status & (AXI_RX_ERR_EOF | AXI_RX_DESC_ERR)) {
+ 		ret = -EIO;
++		goto report;
++	}
++	if (cam_status & CAM_OVERFLOW) {
++		ret = -EOVERFLOW;
+ 		goto report;
+ 	}
+ 
+@@ -338,7 +350,7 @@
+ 	if (dma_mapping_error(dvp->dev, *addr))
+ 		return -EIO;
+ 	if (*addr < PSRAM_START || *addr > PSRAM_END - CAMERA_FRAME_BYTES + 1 ||
+-	    !IS_ALIGNED(*addr, 64)) {
++	    !IS_ALIGNED(*addr, CAMERA_DMA_ALIGN)) {
+ 		dma_unmap_single(dvp->dev, *addr, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
+ 		return -ERANGE;
+ 	}
+@@ -359,7 +371,7 @@
+ 		/* The first attempt can start midway through the sensor's frame. */
+ 		for (unsigned int attempt = 0; attempt < 3; attempt++) {
+ 			ret = s31_dvp_capture_attempt(dvp, frame_addr, false);
+-			if (ret != -ENODATA)
++			if (ret != -ENODATA && ret != -EOVERFLOW)
+ 				break;
+ 		}
+ 		if (ret == -ENODATA)
+@@ -375,7 +387,8 @@
+ {
+ 	struct s31_dvp_stream *stream = data;
+ 	struct s31_dvp *dvp = stream->dvp;
+-	unsigned int accepted = 0, short_frames = 0, superseded = 0, streak = 0;
++	unsigned int accepted = 0, short_frames = 0, overflow = 0;
++	unsigned int superseded = 0, streak = 0;
+ 	int ret;
+ 
+ 	ret = s31_dvp_gate_on(dvp);
+@@ -396,12 +409,15 @@
+ 			break;
+ 		ret = s31_dvp_capture_attempt(dvp, frame_addr, true);
+ 		/* Force the engine idle before unmapping if the link failed to park. */
+-		if (ret && ret != -ENODATA)
++		if (ret && ret != -ENODATA && ret != -EOVERFLOW)
+ 			s31_dvp_gate_off(dvp);
+ 		dma_unmap_single(dvp->dev, frame_addr, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
+-		if (ret == -ENODATA) {
+-			short_frames++;
+-			if (++streak == CAMERA_SHORT_LIMIT)
++		if (ret == -ENODATA || ret == -EOVERFLOW) {
++			if (ret == -ENODATA)
++				short_frames++;
++			else
++				overflow++;
++			if (++streak == CAMERA_BAD_FRAME_LIMIT)
+ 				break;
+ 			continue;
+ 		}
+@@ -423,8 +439,8 @@
+ finish:
+ 	WRITE_ONCE(stream->error, ret);
+ 	wake_up_interruptible(&stream->wait);
+-	dev_info(dvp->dev, "stream stopped: frames=%u short=%u superseded=%u result=%d\n",
+-		 accepted, short_frames, superseded, ret);
++	dev_info(dvp->dev, "stream stopped: frames=%u short=%u overflow=%u superseded=%u result=%d\n",
++		 accepted, short_frames, overflow, superseded, ret);
+ 	return 0;
+ }
+ 
+@@ -654,7 +670,7 @@
+ 	if (!dvp->descs)
+ 		return dev_err_probe(dev, -ENOMEM, "allocate AXI descriptors\n");
+ 	if (dvp->desc_addr < SRAM_START || dvp->desc_addr > SRAM_END - desc_bytes + 1 ||
+-	    !IS_ALIGNED(dvp->desc_addr, CAMERA_TAIL_BYTES))
++	    !IS_ALIGNED(dvp->desc_addr, CAMERA_DMA_ALIGN))
+ 		return dev_err_probe(dev, -ERANGE, "AXI descriptors and frame tail must be aligned in SRAM\n");
+ 
+ 	init_completion(&dvp->frame_end);

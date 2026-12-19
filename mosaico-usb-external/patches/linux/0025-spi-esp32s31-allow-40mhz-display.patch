@@ -1,0 +1,135 @@
+spi: esp32s31: support 40 MHz SPI3 panel transfers
+
+Run GPSPI3 directly from the 40 MHz crystal. Retain 20 MHz and 1 MHz
+dividers for pixel comparison and panel commands, and preserve the
+GPSPI2 clock setup.
+
+diff --git a/drivers/clk/clk-esp32s31.c b/drivers/clk/clk-esp32s31.c
+--- a/drivers/clk/clk-esp32s31.c
++++ b/drivers/clk/clk-esp32s31.c
+@@ -185,7 +185,7 @@
+ /*
+  * 阶段一：消费者调用 clk_prepare_enable(core) 后，由 CCF 调到这里。
+  * 这时才真正配置硬件；仅注册描述表不会执行下面的寄存器写入。
+- * 当前策略固定为 40 MHz XTAL / HS 2 / MST 1 = 20 MHz；
++ * GPSPI2 使用 40 MHz XTAL / HS 2 / MST 1，GPSPI3 使用 XTAL 直通。
+  * 它是控制器工作时钟，外部 SCK 还需后续 SPI CLOCK 寄存器分频。
+  */
+ static int esp32s31_gpspi_core_prepare(struct clk_hw *hw)
+@@ -203,17 +203,10 @@
+ 	       ESP32S31_GPSPI2_MST_CLK_DIV |
+ 	       c->desc->gate;
+ 
+-	/*
+-	 * Source = XTAL: 0.
+-	 * HS divisor = 2: field value 1.
+-	 * MST divisor = 1: field value 0.
+-	 */
+-	/*
+-	 * 阶段一：HS 字段写 1 表示除 2；其余被 mask 选中的选源和 MST
+-	 * 字段在 value 中为 0，分别表示 XTAL、除 1；再把 CORE 门控置 1。
+-	 */
+-	value = esp_clk_field_prep(ESP32S31_GPSPI2_HS_CLK_DIV, 1) |
+-		c->desc->gate;
++	/* Both use XTAL. Only GPSPI2 divides the high-speed clock by two. */
++	value = c->desc->gate;
++	if (c->desc->reg == ESP32S31_HP_CLKRST_GPSPI2_CTRL0)
++		value |= esp_clk_field_prep(ESP32S31_GPSPI2_HS_CLK_DIV, 1);
+ 
+ 	/*
+ 	 * 阶段一：使用共享 syscon 的 regmap 做读改写，保留 mask 外的位。
+diff --git a/drivers/spi/spi-esp32s31.c b/drivers/spi/spi-esp32s31.c
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -74,7 +74,9 @@
+  * 阶段一：与时钟 provider 的 40 MHz / 2 / 1 策略保持一致，单位 Hz。
+  * 用于发现配置不一致；不表示已经产生 20 MHz SCK。
+  */
+-#define ESP32S31_SPI_CORE_RATE	20000000UL
++#define ESP32S31_SPI2_CORE_RATE	20000000UL
++#define ESP32S31_SPI3_CORE_RATE	40000000UL
++#define ESP32S31_SPI3_HALF_RATE	20000000U
+ #define ESP32S31_SPI_TEST_SPEED_HZ  1000000U
+ #define ESP32S31_SPI2_CS_DIS_MASK   GENMASK(5, 0)
+ #define ESP32S31_SPI3_CS_DIS_MASK   GENMASK(2, 0)
+@@ -148,9 +150,10 @@
+ 	 */
+ 	struct clk *bus_clk;
+ 	/*
+-	 * 阶段一：CORE 时钟句柄，管理固定 20 MHz 的 HS/MST 工作时钟。
++	 * CORE 时钟句柄，管理 HS/MST 工作时钟。
+ 	 */
+ 	struct clk *core_clk;
++	u32 core_hz;
+ 	/*
+ 	 * 阶段一：独占复位句柄，防止其他消费者同时接管同一复位线。
+ 	 */
+@@ -239,27 +242,22 @@
+ 
+ static void esp32s31_spi_set_clock(struct esp32s31_spi *es, u32 speed_hz)
+ {
++	u32 divisor = es->core_hz / speed_hz;
+ 	u32 val;
+ 
+ 	val = readl(es->base + ESP32S31_SPI_CLOCK_REG);
+-
+-	/* 清除上一笔传输的分频和直通配置。 */
+ 	val &= ~(ESP32S31_SPI_CLKCNT_L |
+ 		 ESP32S31_SPI_CLKCNT_H |
+ 		 ESP32S31_SPI_CLKCNT_N |
+ 		 ESP32S31_SPI_CLKDIV_PRE |
+ 		 ESP32S31_SPI_CLK_EQU_SYSCLK);
+ 
+-	if (speed_hz == ESP32S31_SPI_CORE_RATE) {
+-		/* SPI3 can use its verified 20 MHz core clock directly. */
++	if (divisor == 1)
+ 		val |= ESP32S31_SPI_CLK_EQU_SYSCLK;
+-	} else {
+-		/* CORE 20 MHz / 1 / 20，目标 SCK 为 1 MHz。 */
+-		val |= FIELD_PREP(ESP32S31_SPI_CLKDIV_PRE, 0) |
+-		       FIELD_PREP(ESP32S31_SPI_CLKCNT_N, 19) |
+-		       FIELD_PREP(ESP32S31_SPI_CLKCNT_H, 9) |
+-		       FIELD_PREP(ESP32S31_SPI_CLKCNT_L, 19);
+-	}
++	else
++		val |= FIELD_PREP(ESP32S31_SPI_CLKCNT_N, divisor - 1) |
++		       FIELD_PREP(ESP32S31_SPI_CLKCNT_H, divisor / 2 - 1) |
++		       FIELD_PREP(ESP32S31_SPI_CLKCNT_L, divisor - 1);
+ 
+ 	writel(val, es->base + ESP32S31_SPI_CLOCK_REG);
+ }
+@@ -443,7 +441,8 @@
+ 					u32 speed_hz)
+ {
+ 	return speed_hz == ESP32S31_SPI_TEST_SPEED_HZ ||
+-	       (es->is_spi3 && speed_hz == ESP32S31_SPI_CORE_RATE);
++	       (es->is_spi3 &&
++		(speed_hz == ESP32S31_SPI3_HALF_RATE || speed_hz == es->core_hz));
+ }
+ 
+ static int esp32s31_spi_setup(struct spi_device *spi)
+@@ -672,10 +671,11 @@
+ 	 * 这里的 return 不走 goto，已登记的 devm action 会负责回收时钟。
+ 	 */
+ 	rate = clk_get_rate(es->core_clk);
+-	if (rate != ESP32S31_SPI_CORE_RATE)
++	if (rate != (es->is_spi3 ? ESP32S31_SPI3_CORE_RATE : ESP32S31_SPI2_CORE_RATE))
+ 		return dev_err_probe(dev, -EINVAL,
+ 				     "unexpected core clock rate: %lu\n",
+ 				     rate);
++	es->core_hz = rate;
+ 
+ 	ret = esp32s31_spi_wait_idle(es);
+ 	if (ret)
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -70,7 +70,7 @@
+     display@0 {
+         compatible = "chipone,co5300";
+         reg = <0>;
+-        spi-max-frequency = <20000000>;
++        spi-max-frequency = <40000000>;
+         spi-tx-bus-width = <4>;
+     };
+ };

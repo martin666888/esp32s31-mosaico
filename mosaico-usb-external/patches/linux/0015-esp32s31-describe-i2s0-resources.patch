@@ -1,0 +1,119 @@
+diff --git a/drivers/clk/clk-esp32s31.c b/drivers/clk/clk-esp32s31.c
+index 0015482813bbf215c132f772636e47bebacdf046..408881dfb596bd78d7126626b488f41335e4a410 100644
+--- a/drivers/clk/clk-esp32s31.c
++++ b/drivers/clk/clk-esp32s31.c
+@@ -82,6 +82,7 @@
+ /* GPSPI2 control register in HP_SYS_CLKRST */
+ #define ESP32S31_HP_CLKRST_GPSPI2_CTRL0	0x06c
+ #define ESP32S31_HP_CLKRST_GPSPI3_CTRL0	0x070
++#define ESP32S31_HP_CLKRST_I2S0_CTRL0	0x0e4
+ 
+ /*
+  * 阶段一：GPSPI2 系统时钟门控；1 为开启，0 为关闭。
+@@ -513,6 +514,11 @@ static const struct esp_clk_desc esp32s31_clk_descs[ESP_S31_CLK_NUM] = {
+ 		.num_parents = ARRAY_SIZE(esp32s31_gpspi_core_parents),
+ 		.ops = &esp32s31_gpspi_core_ops,
+ 	},
++	[ESP_S31_CLK_I2S0_APB] = {
++		.name = "i2s0_apb",
++		.reg = ESP32S31_HP_CLKRST_I2S0_CTRL0,
++		.gate = BIT(0),
++	},
+ };
+ 
+ static const struct clk_ops *esp_clk_pick_ops(const struct esp_clk_desc *d)
+diff --git a/drivers/pinctrl/espressif/pinctrl-esp32s31.c b/drivers/pinctrl/espressif/pinctrl-esp32s31.c
+index b16bc7da93e62daf31e5f3c8d2cb8a0dd68c5d37..a3b1afcf4a3a5535fd8028050c33f7fa85a7a306 100644
+--- a/drivers/pinctrl/espressif/pinctrl-esp32s31.c
++++ b/drivers/pinctrl/espressif/pinctrl-esp32s31.c
+@@ -249,6 +249,26 @@ static const struct esp_pin_function esp32s31_functions[] = {
+ 		.matrix_in = ESP_FUNC_NONE,
+ 		.matrix_out = SPI3_HOLD_PAD_OUT_IDX,
+ 	},
++	[ESP_FUNC_S31_I2S0_BCK_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = I2S0_O_BCK_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_I2S0_MCLK_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = I2S0_MCLK_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_I2S0_WS_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = I2S0_O_WS_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_I2S0_DOUT_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = I2S0_O_SD_PAD_OUT_IDX,
++	},
+ };
+ 
+ static int esp_s31_matrix_set_in(struct esp_pinctrl *epctl, u32 gpio, u32 signal)
+diff --git a/drivers/reset/reset-esp32s31.c b/drivers/reset/reset-esp32s31.c
+index f78df973d2c05b42bb78af07246dcfe651c1d048..fd7daea0e72c938856c0fa371be5857a337f4968 100644
+--- a/drivers/reset/reset-esp32s31.c
++++ b/drivers/reset/reset-esp32s31.c
+@@ -50,6 +50,7 @@
+  */
+ #define ESP32S31_HP_CLKRST_GPSPI2_CTRL0	0x06c
+ #define ESP32S31_HP_CLKRST_GPSPI3_CTRL0	0x070
++#define ESP32S31_HP_CLKRST_I2S0_CTRL0	0x0e4
+ #define ESP32S31_GPSPI2_RST_EN		BIT(2)
+ 
+ struct esp_s31_rst_desc {
+@@ -94,6 +95,10 @@ static const struct esp_s31_rst_desc esp_s31_rst_descs[ESP_S31_RST_NUM] = {
+ 		.reg = ESP32S31_HP_CLKRST_GPSPI3_CTRL0,
+ 		.mask = ESP32S31_GPSPI2_RST_EN,
+ 	},
++	[ESP_S31_RST_I2S0] = {
++		.reg = ESP32S31_HP_CLKRST_I2S0_CTRL0,
++		.mask = BIT(1),
++	},
+ };
+ 
+ struct esp_s31_reset {
+diff --git a/include/dt-bindings/clock/esp32s31.h b/include/dt-bindings/clock/esp32s31.h
+index e2c1e54e5ff874a8849f591a5f4dcf9ced82fffd..b84d0f5a0568b1042b5f6f027a3790e960de8a57 100644
+--- a/include/dt-bindings/clock/esp32s31.h
++++ b/include/dt-bindings/clock/esp32s31.h
+@@ -49,7 +49,8 @@
+  */
+ #define ESP_S31_CLK_GPSPI3_BUS  13
+ #define ESP_S31_CLK_GPSPI3_CORE 14
+-#define ESP_S31_CLK_NUM		15
++#define ESP_S31_CLK_I2S0_APB	15
++#define ESP_S31_CLK_NUM		16
+ 
+ 
+ 
+diff --git a/include/dt-bindings/pinctrl/esp32s31-iomux.h b/include/dt-bindings/pinctrl/esp32s31-iomux.h
+index 0960f943391c9589f694c9142b60ce03fc59ba70..891225934600bb1fcbd40c32222cb43375bffd7c 100644
+--- a/include/dt-bindings/pinctrl/esp32s31-iomux.h
++++ b/include/dt-bindings/pinctrl/esp32s31-iomux.h
+@@ -567,4 +567,9 @@
+ #define ESP_FUNC_S31_SPI3_IO2_ID			12
+ #define ESP_FUNC_S31_SPI3_IO3_ID			13
+ 
++#define ESP_FUNC_S31_I2S0_BCK_ID			14
++#define ESP_FUNC_S31_I2S0_MCLK_ID			15
++#define ESP_FUNC_S31_I2S0_WS_ID			16
++#define ESP_FUNC_S31_I2S0_DOUT_ID			17
++
+ #endif /* ESP32S31_IOMUX_H */
+diff --git a/include/dt-bindings/reset/esp32s31.h b/include/dt-bindings/reset/esp32s31.h
+index 776032d41811ebceb593a4297cf93845003d7883..5164d24904e7962857d7457976e394a96d3c0507 100644
+--- a/include/dt-bindings/reset/esp32s31.h
++++ b/include/dt-bindings/reset/esp32s31.h
+@@ -32,6 +32,7 @@
+  * 阶段一：原有 0～4 加上 GPSPI2 的 5，共 6 条复位资源。
+  */
+ #define ESP_S31_RST_GPSPI3	6
+-#define ESP_S31_RST_NUM		7
++#define ESP_S31_RST_I2S0	7
++#define ESP_S31_RST_NUM		8
+ 
+ #endif /* ESP32S31_RESET_H */

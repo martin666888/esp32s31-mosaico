@@ -1,0 +1,506 @@
+media: esp32s31: keep DVP capture active during preview
+
+Offer a continuous capture mode with a dedicated DMA buffer, latest
+completed frame and reader snapshot. Use the AXI RX completion interrupt
+when available and keep the snapshot path for standalone photos.
+Provide an SRAM DMA tail as in the Mosaico BSP DVP stability patch.
+
+diff --git a/drivers/misc/esp32s31-mosaico-dvp.c b/drivers/misc/esp32s31-mosaico-dvp.c
+--- a/drivers/misc/esp32s31-mosaico-dvp.c
++++ b/drivers/misc/esp32s31-mosaico-dvp.c
+@@ -1,15 +1,18 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * ESP32-S31 LCD_CAM DVP single-frame capture for the Mosaico H2 slot.
++ * ESP32-S31 LCD_CAM DVP capture and streaming for the Mosaico H2 slot.
+  * Userspace configures the sensor for 640x480 UYVY before opening the node.
+  */
+ #include <linux/bitfield.h>
++#include <linux/completion.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/fs.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/ioctl.h>
+ #include <linux/iopoll.h>
+ #include <linux/kref.h>
++#include <linux/kthread.h>
+ #include <linux/mfd/syscon.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+@@ -18,7 +21,10 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
++#include <linux/sched/task.h>
+ #include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/wait.h>
+ 
+ #define CLK_AXI_PDMA		0x078
+ #define AXI_PDMA_ENABLE		BIT(0)
+@@ -55,6 +61,7 @@
+ #define AXI_RX_EOF		BIT(1)
+ #define AXI_RX_ERR_EOF		BIT(2)
+ #define AXI_RX_DESC_ERR		BIT(3)
++#define AXI_RX_FRAME_EVENTS	(AXI_RX_EOF | AXI_RX_ERR_EOF | AXI_RX_DESC_ERR)
+ #define AXI_RX_EVENT_MASK	GENMASK(6, 0)
+ #define AXI_RX_CONF0		0x10
+ #define AXI_RX_RESET		BIT(0)
+@@ -89,9 +96,14 @@
+ 
+ /* Private ioctl shared with scripts/mosaico-camera-probe.c. */
+ #define MOSAICO_CAMERA_REFRESH	_IO('M', 1)
++#define MOSAICO_CAMERA_STREAM_ON	_IO('M', 2)
+ #define CAMERA_FRAME_BYTES	(640 * 480 * 2)
+ #define DESC_PAYLOAD_BYTES	4032
+ #define CAMERA_DESC_COUNT	DIV_ROUND_UP(CAMERA_FRAME_BYTES, DESC_PAYLOAD_BYTES)
++#define CAMERA_TAIL_BYTES	64
++#define CAMERA_CAPTURE_TIMEOUT_US	800000
++#define CAMERA_IRQ_WAIT_MS	90
++#define CAMERA_SHORT_LIMIT	8
+ 
+ struct s31_dvp_desc {
+ 	__le32 control;
+@@ -99,6 +111,9 @@
+ 	__le32 next;
+ 	__le32 reserved;
+ };
++
++#define CAMERA_TAIL_OFFSET	ALIGN((CAMERA_DESC_COUNT + 1) * sizeof(struct s31_dvp_desc), \
++				      CAMERA_TAIL_BYTES)
+ 
+ struct s31_dvp {
+ 	struct device *dev;
+@@ -112,10 +127,27 @@
+ 	struct regmap *clkrst;
+ 	struct s31_dvp_desc *descs;
+ 	dma_addr_t desc_addr;
++	struct s31_dvp_stream *stream;
++	struct completion frame_end;
++	int irq;
++	bool irq_armed;
++	bool irq_fallback;
++};
++
++struct s31_dvp_stream {
++	struct s31_dvp *dvp;
++	struct task_struct *worker;
++	wait_queue_head_t wait;
++	spinlock_t lock;
++	void *incoming;
++	void *ready;
++	bool has_frame;
++	int error;
+ };
+ 
+ struct s31_dvp_file {
+ 	struct s31_dvp *dvp;
++	struct s31_dvp_stream *stream;
+ 	void *pixels;
+ 	bool valid;
+ };
+@@ -172,15 +204,22 @@
+ 				  LCDCAM_CLK_ENABLE | LCDCAM_CAMERA_PLL160);
+ }
+ 
+-static void s31_dvp_setup(struct s31_dvp *dvp, dma_addr_t frame_addr)
+-{
+-	size_t offset = 0;
+-
++static void s31_dvp_setup(struct s31_dvp *dvp)
++{
+ 	writel(AXI_REG_CLOCK, dvp->axi + AXI_MISC);
+ 	writel(SRAM_START, dvp->axi + AXI_SRAM_START_REG);
+ 	writel(SRAM_END, dvp->axi + AXI_SRAM_END_REG);
+ 	writel(AXI_EXTERNAL_START, dvp->axi + AXI_EXTERNAL_START_REG);
+ 	writel(AXI_EXTERNAL_END, dvp->axi + AXI_EXTERNAL_END_REG);
++	writel(0, dvp->cam + CAM_INT_ENA);
++	writel(0, dvp->cam + CAM_CONVERTER);
++	writel(CAM_RESET, dvp->cam + CAM_CTRL1);
++}
++
++static void s31_dvp_arm(struct s31_dvp *dvp, dma_addr_t frame_addr, bool streaming)
++{
++	size_t offset = 0;
++
+ 	writel(AXI_RX_RESET, dvp->axi + AXI_RX_CONF0);
+ 	writel(FIELD_PREP(AXI_RX_BURST, 2) | AXI_RX_DESC_BURST,
+ 	       dvp->axi + AXI_RX_CONF0);
+@@ -195,36 +234,77 @@
+ 
+ 		dvp->descs[i].control = cpu_to_le32(FIELD_PREP(DESC_SIZE, size) | DESC_OWNER_DMA);
+ 		dvp->descs[i].buffer = cpu_to_le32(frame_addr + offset);
+-		dvp->descs[i].next = i + 1 == CAMERA_DESC_COUNT ? 0 :
++		dvp->descs[i].next = i + 1 == CAMERA_DESC_COUNT && !streaming ? 0 :
+ 			cpu_to_le32(dvp->desc_addr + (i + 1) * sizeof(*dvp->descs));
+ 		offset += size;
+ 	}
++	if (streaming) {
++		struct s31_dvp_desc *tail = &dvp->descs[CAMERA_DESC_COUNT];
++
++		/* Isolate trailing bytes from the sensor at the frame boundary. */
++		tail->control = cpu_to_le32(FIELD_PREP(DESC_SIZE, CAMERA_TAIL_BYTES) |
++					    DESC_OWNER_DMA);
++		tail->buffer = cpu_to_le32(dvp->desc_addr + CAMERA_TAIL_OFFSET);
++		tail->next = 0;
++	}
+ 	dma_wmb();
+ 
+-	writel(0, dvp->cam + CAM_INT_ENA);
+ 	writel(CAM_OVERFLOW, dvp->cam + CAM_INT_CLR);
+-	writel(0, dvp->cam + CAM_CONVERTER);
+-	writel(CAM_RESET, dvp->cam + CAM_CTRL1);
++	if (!streaming)
++		writel(CAM_RESET, dvp->cam + CAM_CTRL1);
+ 	writel(CAM_RESET_FIFO, dvp->cam + CAM_CTRL1);
+ 	writel(CAM_INVERT_VSYNC, dvp->cam + CAM_CTRL1);
+ 	writel(CAM_EOF_ON_VSYNC, dvp->cam + CAM_CTRL);
+ 	writel(dvp->desc_addr, dvp->axi + AXI_RX_DESC);
+ }
+ 
+-static int s31_dvp_capture_attempt(struct s31_dvp *dvp, dma_addr_t frame_addr)
+-{
++static irqreturn_t s31_dvp_frame_irq(int irq, void *data)
++{
++	struct s31_dvp *dvp = data;
++
++	if (!READ_ONCE(dvp->irq_armed) ||
++	    !(readl(dvp->axi + AXI_RX_RAW) & AXI_RX_FRAME_EVENTS))
++		return IRQ_NONE;
++
++	writel(0, dvp->axi + AXI_RX_ENA);
++	WRITE_ONCE(dvp->irq_armed, false);
++	complete(&dvp->frame_end);
++	return IRQ_HANDLED;
++}
++
++static int s31_dvp_capture_attempt(struct s31_dvp *dvp, dma_addr_t frame_addr,
++				   bool streaming)
++{
++	bool use_irq = streaming && dvp->irq > 0 && !dvp->irq_fallback;
++	u32 timeout = CAMERA_CAPTURE_TIMEOUT_US;
+ 	u32 status, cam_status, link;
+ 	size_t total = 0;
+ 	int ret;
+ 
+-	s31_dvp_setup(dvp, frame_addr);
++	s31_dvp_arm(dvp, frame_addr, streaming);
++	if (use_irq) {
++		reinit_completion(&dvp->frame_end);
++		WRITE_ONCE(dvp->irq_armed, true);
++		writel(AXI_RX_FRAME_EVENTS, dvp->axi + AXI_RX_ENA);
++	}
+ 	writel(AXI_RX_START, dvp->axi + AXI_RX_LINK);
+ 	writel(CAM_EOF_ON_VSYNC | CAM_UPDATE, dvp->cam + CAM_CTRL);
+ 	writel(CAM_INVERT_VSYNC | CAM_START, dvp->cam + CAM_CTRL1);
+ 
++	if (use_irq &&
++	    !wait_for_completion_timeout(&dvp->frame_end, msecs_to_jiffies(CAMERA_IRQ_WAIT_MS))) {
++		writel(0, dvp->axi + AXI_RX_ENA);
++		WRITE_ONCE(dvp->irq_armed, false);
++		synchronize_irq(dvp->irq);
++		if (!completion_done(&dvp->frame_end) &&
++		    (readl(dvp->axi + AXI_RX_RAW) & AXI_RX_FRAME_EVENTS)) {
++			dvp->irq_fallback = true;
++			dev_warn_once(dvp->dev, "AXI RX IRQ missing, using polling\n");
++		}
++		timeout -= CAMERA_IRQ_WAIT_MS * USEC_PER_MSEC;
++	}
+ 	ret = readl_poll_timeout(dvp->axi + AXI_RX_RAW, status,
+-				status & (AXI_RX_EOF | AXI_RX_ERR_EOF | AXI_RX_DESC_ERR),
+-				200, 800000);
++				 status & AXI_RX_FRAME_EVENTS, 200, timeout);
+ 	cam_status = readl(dvp->cam + CAM_INT_RAW);
+ 	writel(CAM_INVERT_VSYNC, dvp->cam + CAM_CTRL1);
+ 	writel(CAM_EOF_ON_VSYNC | CAM_UPDATE, dvp->cam + CAM_CTRL);
+@@ -263,25 +343,33 @@
+ 	return ret;
+ }
+ 
++static int s31_dvp_map(struct s31_dvp *dvp, void *pixels, dma_addr_t *addr)
++{
++	*addr = dma_map_single(dvp->dev, pixels, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
++	if (dma_mapping_error(dvp->dev, *addr))
++		return -EIO;
++	if (*addr < PSRAM_START || *addr > PSRAM_END - CAMERA_FRAME_BYTES + 1 ||
++	    !IS_ALIGNED(*addr, 64)) {
++		dma_unmap_single(dvp->dev, *addr, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
++		return -ERANGE;
++	}
++	return 0;
++}
++
+ static int s31_dvp_capture(struct s31_dvp *dvp, void *pixels)
+ {
+ 	dma_addr_t frame_addr;
+ 	int ret;
+ 
+-	frame_addr = dma_map_single(dvp->dev, pixels, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
+-	if (dma_mapping_error(dvp->dev, frame_addr))
+-		return -EIO;
+-	if (frame_addr < PSRAM_START || frame_addr > PSRAM_END - CAMERA_FRAME_BYTES + 1 ||
+-	    !IS_ALIGNED(frame_addr, 64)) {
+-		ret = -ERANGE;
+-		goto unmap;
+-	}
+-
++	ret = s31_dvp_map(dvp, pixels, &frame_addr);
++	if (ret)
++		return ret;
+ 	ret = s31_dvp_gate_on(dvp);
+ 	if (!ret) {
++		s31_dvp_setup(dvp);
+ 		/* The first attempt can start midway through the sensor's frame. */
+ 		for (unsigned int attempt = 0; attempt < 3; attempt++) {
+-			ret = s31_dvp_capture_attempt(dvp, frame_addr);
++			ret = s31_dvp_capture_attempt(dvp, frame_addr, false);
+ 			if (ret != -ENODATA)
+ 				break;
+ 		}
+@@ -290,9 +378,140 @@
+ 	}
+ 	/* Also resets the exclusive AXI engine if it failed to park. */
+ 	s31_dvp_gate_off(dvp);
+-unmap:
+ 	dma_unmap_single(dvp->dev, frame_addr, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
+ 	return ret;
++}
++
++static int s31_dvp_stream_worker(void *data)
++{
++	struct s31_dvp_stream *stream = data;
++	struct s31_dvp *dvp = stream->dvp;
++	unsigned int accepted = 0, short_frames = 0, superseded = 0, streak = 0;
++	int ret;
++
++	ret = s31_dvp_gate_on(dvp);
++	if (ret) {
++		s31_dvp_gate_off(dvp);
++		goto finish;
++	}
++	s31_dvp_setup(dvp);
++	for (;;) {
++		dma_addr_t frame_addr;
++
++		if (kthread_should_stop()) {
++			ret = 0;
++			break;
++		}
++		ret = s31_dvp_map(dvp, stream->incoming, &frame_addr);
++		if (ret)
++			break;
++		ret = s31_dvp_capture_attempt(dvp, frame_addr, true);
++		/* Force the engine idle before unmapping if the link failed to park. */
++		if (ret && ret != -ENODATA)
++			s31_dvp_gate_off(dvp);
++		dma_unmap_single(dvp->dev, frame_addr, CAMERA_FRAME_BYTES, DMA_FROM_DEVICE);
++		if (ret == -ENODATA) {
++			short_frames++;
++			if (++streak == CAMERA_SHORT_LIMIT)
++				break;
++			continue;
++		}
++		if (ret)
++			goto finish;
++
++		streak = 0;
++		accepted++;
++		/* Keep only the newest unclaimed frame. The reader has its own buffer. */
++		spin_lock(&stream->lock);
++		if (stream->has_frame)
++			superseded++;
++		swap(stream->ready, stream->incoming);
++		WRITE_ONCE(stream->has_frame, true);
++		spin_unlock(&stream->lock);
++		wake_up_interruptible(&stream->wait);
++	}
++	s31_dvp_gate_off(dvp);
++finish:
++	WRITE_ONCE(stream->error, ret);
++	wake_up_interruptible(&stream->wait);
++	dev_info(dvp->dev, "stream stopped: frames=%u short=%u superseded=%u result=%d\n",
++		 accepted, short_frames, superseded, ret);
++	return 0;
++}
++
++static int s31_dvp_start_stream(struct s31_dvp_file *frame)
++{
++	struct s31_dvp *dvp = frame->dvp;
++	struct s31_dvp_stream *stream;
++	int ret = -ENOMEM;
++
++	if (frame->stream)
++		return 0;
++	stream = kzalloc(sizeof(*stream), GFP_KERNEL);
++	if (!stream)
++		return -ENOMEM;
++	stream->incoming = alloc_pages_exact(CAMERA_FRAME_BYTES, GFP_KERNEL);
++	if (!stream->incoming)
++		goto free_stream;
++	stream->ready = alloc_pages_exact(CAMERA_FRAME_BYTES, GFP_KERNEL);
++	if (!stream->ready)
++		goto free_incoming;
++
++	stream->dvp = dvp;
++	init_waitqueue_head(&stream->wait);
++	spin_lock_init(&stream->lock);
++	stream->worker = kthread_create(s31_dvp_stream_worker, stream, "mosaico-dvp");
++	if (IS_ERR(stream->worker)) {
++		ret = PTR_ERR(stream->worker);
++		goto free_ready;
++	}
++	/* Keep the task valid until close even if capture fails early. */
++	get_task_struct(stream->worker);
++	frame->stream = stream;
++	dvp->stream = stream;
++	wake_up_process(stream->worker);
++	return 0;
++
++free_ready:
++	free_pages_exact(stream->ready, CAMERA_FRAME_BYTES);
++free_incoming:
++	free_pages_exact(stream->incoming, CAMERA_FRAME_BYTES);
++free_stream:
++	kfree(stream);
++	return ret;
++}
++
++static void s31_dvp_stop_stream(struct s31_dvp *dvp)
++{
++	struct s31_dvp_stream *stream = dvp->stream;
++
++	if (stream) {
++		kthread_stop(stream->worker);
++		put_task_struct(stream->worker);
++		dvp->stream = NULL;
++	}
++}
++
++static int s31_dvp_dequeue(struct s31_dvp_file *frame)
++{
++	struct s31_dvp_stream *stream = frame->stream;
++	long ret;
++
++	ret = wait_event_interruptible_timeout(stream->wait,
++					       READ_ONCE(stream->has_frame) ||
++					       READ_ONCE(stream->error),
++					       msecs_to_jiffies(2000));
++	if (ret <= 0)
++		return ret ?: -ETIMEDOUT;
++	ret = READ_ONCE(stream->error);
++	if (ret)
++		return ret;
++
++	spin_lock(&stream->lock);
++	swap(stream->ready, frame->pixels);
++	WRITE_ONCE(stream->has_frame, false);
++	spin_unlock(&stream->lock);
++	return 0;
+ }
+ 
+ static int s31_dvp_open(struct inode *inode, struct file *file)
+@@ -364,13 +583,18 @@
+ 	struct s31_dvp *dvp = frame->dvp;
+ 	int ret = -ENODEV;
+ 
+-	if (command != MOSAICO_CAMERA_REFRESH)
++	if (command != MOSAICO_CAMERA_REFRESH && command != MOSAICO_CAMERA_STREAM_ON)
+ 		return -ENOTTY;
+ 	if (mutex_lock_interruptible(&dvp->lock))
+ 		return -ERESTARTSYS;
+ 	if (!dvp->detached) {
+-		ret = s31_dvp_capture(dvp, frame->pixels);
+-		frame->valid = !ret;
++		if (command == MOSAICO_CAMERA_STREAM_ON) {
++			ret = s31_dvp_start_stream(frame);
++		} else {
++			ret = frame->stream ? s31_dvp_dequeue(frame) :
++			      s31_dvp_capture(dvp, frame->pixels);
++			frame->valid = !ret;
++		}
+ 	}
+ 	mutex_unlock(&dvp->lock);
+ 	return ret;
+@@ -381,11 +605,18 @@
+ 	struct s31_dvp_file *frame = file->private_data;
+ 	struct s31_dvp *dvp = frame->dvp;
+ 
++	mutex_lock(&dvp->lock);
++	s31_dvp_stop_stream(dvp);
++	dvp->busy = false;
++	mutex_unlock(&dvp->lock);
++
++	if (frame->stream) {
++		free_pages_exact(frame->stream->ready, CAMERA_FRAME_BYTES);
++		free_pages_exact(frame->stream->incoming, CAMERA_FRAME_BYTES);
++		kfree(frame->stream);
++	}
+ 	free_pages_exact(frame->pixels, CAMERA_FRAME_BYTES);
+ 	kfree(frame);
+-	mutex_lock(&dvp->lock);
+-	dvp->busy = false;
+-	mutex_unlock(&dvp->lock);
+ 	s31_dvp_put(dvp);
+ 	return 0;
+ }
+@@ -402,7 +633,7 @@
+ {
+ 	struct device *dev = &pdev->dev;
+ 	struct s31_dvp *dvp;
+-	size_t desc_bytes = sizeof(*dvp->descs) * CAMERA_DESC_COUNT;
++	size_t desc_bytes = CAMERA_TAIL_OFFSET + CAMERA_TAIL_BYTES;
+ 	int ret;
+ 
+ 	dvp = kzalloc(sizeof(*dvp), GFP_KERNEL);
+@@ -430,8 +661,20 @@
+ 	dvp->descs = dmam_alloc_coherent(dev, desc_bytes, &dvp->desc_addr, GFP_KERNEL);
+ 	if (!dvp->descs)
+ 		return dev_err_probe(dev, -ENOMEM, "allocate AXI descriptors\n");
+-	if (dvp->desc_addr < SRAM_START || dvp->desc_addr > SRAM_END - desc_bytes + 1)
+-		return dev_err_probe(dev, -ERANGE, "AXI descriptor chain must be in SRAM\n");
++	if (dvp->desc_addr < SRAM_START || dvp->desc_addr > SRAM_END - desc_bytes + 1 ||
++	    !IS_ALIGNED(dvp->desc_addr, CAMERA_TAIL_BYTES))
++		return dev_err_probe(dev, -ERANGE, "AXI descriptors and frame tail must be aligned in SRAM\n");
++
++	init_completion(&dvp->frame_end);
++	dvp->irq = platform_get_irq_optional(pdev, 0);
++	if (dvp->irq == -EPROBE_DEFER)
++		return dvp->irq;
++	if (dvp->irq > 0) {
++		ret = devm_request_irq(dev, dvp->irq, s31_dvp_frame_irq, 0,
++				       "mosaico-dvp-rx", dvp);
++		if (ret)
++			return dev_err_probe(dev, ret, "request AXI RX interrupt\n");
++	}
+ 
+ 	dvp->misc.minor = MISC_DYNAMIC_MINOR;
+ 	dvp->misc.name = "mosaico-camera";
+@@ -453,6 +696,7 @@
+ 	misc_deregister(&dvp->misc);
+ 	mutex_lock(&dvp->lock);
+ 	dvp->detached = true;
++	s31_dvp_stop_stream(dvp);
+ 	mutex_unlock(&dvp->lock);
+ }
+ 
+@@ -472,5 +716,5 @@
+ };
+ module_platform_driver(s31_dvp_driver);
+ 
+-MODULE_DESCRIPTION("ESP32-S31 Mosaico H2 single-frame DVP capture");
++MODULE_DESCRIPTION("ESP32-S31 Mosaico H2 DVP capture");
+ MODULE_LICENSE("GPL");
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31.dts b/arch/riscv/boot/dts/espressif/esp32s31.dts
+--- a/arch/riscv/boot/dts/espressif/esp32s31.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31.dts
+@@ -287,6 +287,9 @@
+ 			compatible = "esp,mosaico-v1.2-dvp-capture";
+ 			reg = <0x20396000 0x1000>, <0x20348000 0x1000>;
+ 			reg-names = "camera", "dma";
++			interrupt-parent = <&intmtx>;
++			/* AXI PDMA RX channel 0, per ESP32-S31 interrupts.h. */
++			interrupts = <48 IRQ_TYPE_LEVEL_HIGH>;
+ 			dma-noncoherent;
+ 			esp,clkrst = <&sysctl>;
+ 			status = "disabled";

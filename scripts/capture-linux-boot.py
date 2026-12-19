@@ -1,17 +1,20 @@
 import datetime
-import pathlib
 import re
 import sys
 import time
+from device_options import ROOT, uart_port
+
+selected_port = uart_port()
 import serial
 
-root = pathlib.Path('/userdata/esp32s31')
+root = ROOT
+(root / "logs").mkdir(exist_ok=True)
 stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
 log = root / 'logs' / f'linux-boot-{stamp}.bin'
 port = serial.Serial(port=None, baudrate=115200, timeout=0.25, exclusive=True)
 port.dtr = False
 port.rts = False
-port.port = '/dev/serial/by-id/usb-1a86_USB_Single_Serial_5CE6060430-if00'
+port.port = selected_port
 print(f'Capturing UART for 120 seconds; log: {log}', flush=True)
 received = bytearray()
 probe_sent = False

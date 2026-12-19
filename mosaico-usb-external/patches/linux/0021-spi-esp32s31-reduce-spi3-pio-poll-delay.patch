@@ -1,0 +1,36 @@
+spi: esp32s31: avoid sleeping a tick per SPI3 PIO chunk
+
+Poll briefly for the transfer to finish before falling back to the existing
+sleeping wait. The timer tick on the Mosaico configuration is 4 ms, while
+a 64-byte block at 1 MHz transfers in 128 us in quad mode.
+
+diff --git a/drivers/spi/spi-esp32s31.c b/drivers/spi/spi-esp32s31.c
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -126,6 +126,7 @@
+ #define ESP32S31_SPI_PIO_STATUS_MASK (ESP32S31_SPI_TRANS_DONE | \
+                                      ESP32S31_SPI_PIO_ERROR_MASK)
+ #define ESP32S31_SPI_POLL_US         1
++#define ESP32S31_SPI3_FAST_POLL_US   750
+ #define ESP32S31_SPI_TIMEOUT_US      10000
+ 
+ /*
+@@ -163,6 +164,18 @@
+ 	u32 cmd;
+ 
+ 	/* 阶段二：等 USR 由硬件清零；超时返回 -ETIMEDOUT。 */
++	/*
++	 * SPI3 分块传屏时，避免每个最多 64 字节的块等待一个 4 ms tick。
++	 * 1 MHz 单线的 64 字节需要 512 µs，四线需要 128 µs。
++	 * 短轮询未完成时，仍交给原先有超时的睡眠轮询。
++	 */
++	if (es->is_spi3 &&
++	    !readl_poll_timeout_atomic(es->base + ESP32S31_SPI_CMD, cmd,
++				       !(cmd & ESP32S31_SPI_CMD_USR),
++				       ESP32S31_SPI_POLL_US,
++				       ESP32S31_SPI3_FAST_POLL_US))
++		return 0;
++
+ 	return readl_poll_timeout(es->base + ESP32S31_SPI_CMD, cmd,
+ 				  !(cmd & ESP32S31_SPI_CMD_USR),
+ 				  ESP32S31_SPI_POLL_US,

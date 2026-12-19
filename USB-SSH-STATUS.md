@@ -2,6 +2,8 @@
 
 2026-10-19: RK3588 and Windows USB networking, DHCP and SSH verified on hardware.
 
+See [per-board USB settings and serial ports](docs/DEVICE.md) for current builds. The results below refer to the original test firmware.
+
 ## Connect
 
 Connect the Mosaico Type-C port to the host with a USB data cable. Boot normally without BOOT. UART is optional for SSH and remains useful for boot diagnostics.
@@ -22,7 +24,7 @@ Exit with `exit`. The root filesystem is read-only; `/tmp` is writable RAM stora
 
 - Full flash digest matched the frozen candidate.
 - Linux `6.18.0-mosaico-v1.2-usb`, build #3, boots successfully.
-- RK3588 binds `cdc_ncm` to `enx022904d0a419`.
+- The RK3588 host loaded the `cdc_ncm` driver for the USB network interface.
 - DHCP automatically assigns `192.168.7.1/30`; ping passes.
 - Pinned host-key verification and client public-key authentication pass.
 - Remote commands, temporary-file read/write and interactive `/dev/pts/0` pass.
@@ -63,10 +65,10 @@ The original BSP supplies host FIFO sizes but no usable device layout. Hardware 
 
 Descriptor DMA caused reproducible corruption of received frame bytes. The host sent a correct SSH version packet, but a byte changed on receipt. A byte-copy self-check passed. Conventional buffer DMA resolved SSH and DHCP; the binary roundtrip passed. This bring-up kernel retains a rate-limited NCM receive-copy consistency check; no mismatches were reported.
 
-RK3588 NetworkManager originally excluded Ethernet devices. `/etc/NetworkManager/conf.d/90-mosaico-usb.conf` adds an exception for MAC `02:29:04:d0:a4:19`. Connection `mosaico-usb` uses DHCP, with default routing and automatic DNS disabled.
+On the test host, NetworkManager excluded Ethernet devices by default. The USB connection used a per-interface exception and DHCP, with default routing and automatic DNS disabled. If the USB ID changes, check the interface with `ip -br link` and update the connection profile.
 
 ## Recovery
 
-Original NOR backup remains verified: SHA256 `fc4aa95dd3483e68d2cf06729e72eba7d906fdffd81de06dc5ae767b66fc9a83`. Recovery instructions and backups are kept in the private local workspace; they are not distributed in this repository. UART-only Linux remains in `/userdata/esp32s31/backups/uart-linux-20261019/` and locally as `s31_full_flash.bin`.
+Keep the verified NOR backup and its SHA-256 for each board in private storage. This repository does not distribute backups or device keys.
 
-Use frozen candidate files for subsequent flashes. The plan used for this 2026-10-19 record selected `/userdata/esp32s31/checks/usb-candidate-3212a0c4e87a/`; read the current local plan and root README for subsequent candidates. `flash-usb-update.py` updates kernel and DTB, then compares the complete image. A fresh physical ROM download-mode entry is required.
+Use the [file-only preflight](docs/DEVICE.md) with the intended image digest, backup and local candidate plan. A physical update additionally requires an explicit ROM download port.

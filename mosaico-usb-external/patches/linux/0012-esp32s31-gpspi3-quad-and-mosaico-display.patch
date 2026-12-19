@@ -1,0 +1,386 @@
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+index 5e1b1f5272c11f4c1ef641fe42af8d6774d8238d..314f464b93b448330c3ed5b511b906010edd351c 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -5,6 +5,7 @@ / {
+     model = "Espressif ESP-Mosaico V1.2 (USB NCM SSH)";
+     aliases {
+         spi2 = &spi2;
++        spi3 = &spi3;
+     };
+     chosen {
+         stdout-path = "serial0:115200n8";
+@@ -29,6 +30,18 @@ spi2_test_pins: spi2-test-pins {
+         drive-strength = <5>;
+         output-enable;
+     };
++
++    spi3_lcd_pins: spi3-lcd-pins {
++        pinmux = <ESP_PINMUX(42, ESP_FUNC_S31_SPI3_SCK_ID)>,
++                 <ESP_PINMUX(36, ESP_FUNC_S31_SPI3_IO0_ID)>,
++                 <ESP_PINMUX(51, ESP_FUNC_S31_SPI3_IO1_ID)>,
++                 <ESP_PINMUX(35, ESP_FUNC_S31_SPI3_IO2_ID)>,
++                 <ESP_PINMUX(9, ESP_FUNC_S31_SPI3_IO3_ID)>;
++        bias-disable;
++        drive-push-pull;
++        drive-strength = <5>;
++        output-enable;
++    };
+ };
+ 
+ &spi2 {
+@@ -44,3 +57,18 @@ spi-test@0 {
+         spi-max-frequency = <1000000>;
+     };
+ };
++
++/* The CO5300 bring-up tool controls the rail and reset via GPIO cdev. */
++&spi3 {
++    status = "okay";
++    pinctrl-names = "default";
++    pinctrl-0 = <&spi3_lcd_pins>;
++    cs-gpios = <&gpio 50 GPIO_ACTIVE_LOW>;
++
++    display@0 {
++        compatible = "chipone,co5300";
++        reg = <0>;
++        spi-max-frequency = <1000000>;
++        spi-tx-bus-width = <4>;
++    };
++};
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31.dts b/arch/riscv/boot/dts/espressif/esp32s31.dts
+index de1424502e66e7880b0a6214dcb8cf9bd011904e..b93578ccbcb531f2c2bbf93d2feb3e874256686a 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31.dts
+@@ -302,6 +302,19 @@ spi2: spi@2038f000{
+     		status = "disabled";
+ 		};
+ 
++		spi3: spi@20390000 {
++			compatible = "esp,esp32s31-spi3";
++			reg = <0x20390000 0x1000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			clocks = <&clk ESP_S31_CLK_GPSPI3_BUS>,
++				 <&clk ESP_S31_CLK_GPSPI3_CORE>;
++			clock-names = "bus", "core";
++			resets = <&rst ESP_S31_RST_GPSPI3>;
++			reset-names = "spi";
++			status = "disabled";
++		};
++
+ 		/*
+ 		 * Synopsys DWMAC-3.70a, driven by stmmac through the
+ 		 * dwmac-esp32s31 glue.
+diff --git a/drivers/clk/clk-esp32s31.c b/drivers/clk/clk-esp32s31.c
+index c43dfe840f8fa16becfab90c6fd5881cedb41994..0015482813bbf215c132f772636e47bebacdf046 100644
+--- a/drivers/clk/clk-esp32s31.c
++++ b/drivers/clk/clk-esp32s31.c
+@@ -81,6 +81,7 @@
+  */
+ /* GPSPI2 control register in HP_SYS_CLKRST */
+ #define ESP32S31_HP_CLKRST_GPSPI2_CTRL0	0x06c
++#define ESP32S31_HP_CLKRST_GPSPI3_CTRL0	0x070
+ 
+ /*
+  * 阶段一：GPSPI2 系统时钟门控；1 为开启，0 为关闭。
+@@ -186,7 +187,7 @@ static void esp_clk_unprepare(struct clk_hw *hw)
+  * 当前策略固定为 40 MHz XTAL / HS 2 / MST 1 = 20 MHz；
+  * 它是控制器工作时钟，外部 SCK 还需后续 SPI CLOCK 寄存器分频。
+  */
+-static int esp32s31_gpspi2_core_prepare(struct clk_hw *hw)
++static int esp32s31_gpspi_core_prepare(struct clk_hw *hw)
+ {
+ 	struct esp_clk *c = to_esp_clk(hw);
+ 	u32 mask;
+@@ -226,7 +227,7 @@ static int esp32s31_gpspi2_core_prepare(struct clk_hw *hw)
+  * 这是寄存器配置对应的计算值，不是逻辑分析仪测到的引脚频率。
+  */
+ static unsigned long
+-esp32s31_gpspi2_core_recalc_rate(struct clk_hw *hw,
++esp32s31_gpspi_core_recalc_rate(struct clk_hw *hw,
+ 			       unsigned long parent_rate)
+ {
+ 	struct esp_clk *c = to_esp_clk(hw);
+@@ -264,10 +265,10 @@ esp32s31_gpspi2_core_recalc_rate(struct clk_hw *hw,
+  * 阶段一：把配置、关闭和频率计算三个动作交给 CCF。
+  * 关闭复用已有 esp_clk_unprepare，它只清 desc->gate，不改复位和分频。
+  */
+-static const struct clk_ops esp32s31_gpspi2_core_ops = {
+-	.prepare = esp32s31_gpspi2_core_prepare,
++static const struct clk_ops esp32s31_gpspi_core_ops = {
++	.prepare = esp32s31_gpspi_core_prepare,
+ 	.unprepare = esp_clk_unprepare,
+-	.recalc_rate = esp32s31_gpspi2_core_recalc_rate,
++	.recalc_rate = esp32s31_gpspi_core_recalc_rate,
+ };
+ 
+ /* The field holds div - 1, the encoding clk-divider calls the default one. */
+@@ -389,7 +390,7 @@ static const char * const esp32s31_usb_otghs_phyref_parents[] = { "xtal" };
+  * 由 clk_parent_data.fw_name 解析到已有的 40 MHz fixed-clock。
+  * 它不是 SPI 消费者节点中 bus/core 的资源名。
+  */
+-static const char * const esp32s31_gpspi2_core_parents[] = {"xtal"};
++static const char * const esp32s31_gpspi_core_parents[] = {"xtal"};
+ 
+ static const struct esp_clk_desc esp32s31_clk_descs[ESP_S31_CLK_NUM] = {
+ 	[ESP_S31_CLK_IOMUX_APB] = {
+@@ -495,9 +496,22 @@ static const struct esp_clk_desc esp32s31_clk_descs[ESP_S31_CLK_NUM] = {
+ 		.name = "gpspi2_core",
+ 		.reg = ESP32S31_HP_CLKRST_GPSPI2_CTRL0,
+ 		.gate = ESP32S31_GPSPI2_CORE_GATES,
+-		.parents = esp32s31_gpspi2_core_parents,
+-		.num_parents = ARRAY_SIZE(esp32s31_gpspi2_core_parents),
+-		.ops = &esp32s31_gpspi2_core_ops,
++		.parents = esp32s31_gpspi_core_parents,
++		.num_parents = ARRAY_SIZE(esp32s31_gpspi_core_parents),
++		.ops = &esp32s31_gpspi_core_ops,
++	},
++	[ESP_S31_CLK_GPSPI3_BUS] = {
++		.name = "gpspi3_bus",
++		.reg  = ESP32S31_HP_CLKRST_GPSPI3_CTRL0,
++		.gate = ESP32S31_GPSPI2_BUS_GATES,
++	},
++	[ESP_S31_CLK_GPSPI3_CORE] = {
++		.name = "gpspi3_core",
++		.reg = ESP32S31_HP_CLKRST_GPSPI3_CTRL0,
++		.gate = ESP32S31_GPSPI2_CORE_GATES,
++		.parents = esp32s31_gpspi_core_parents,
++		.num_parents = ARRAY_SIZE(esp32s31_gpspi_core_parents),
++		.ops = &esp32s31_gpspi_core_ops,
+ 	},
+ };
+ 
+diff --git a/drivers/pinctrl/espressif/pinctrl-esp32s31.c b/drivers/pinctrl/espressif/pinctrl-esp32s31.c
+index 7933e8e2f3b9a463c1e4541647b1d2bce16df6d1..b16bc7da93e62daf31e5f3c8d2cb8a0dd68c5d37 100644
+--- a/drivers/pinctrl/espressif/pinctrl-esp32s31.c
++++ b/drivers/pinctrl/espressif/pinctrl-esp32s31.c
+@@ -224,6 +224,31 @@ static const struct esp_pin_function esp32s31_functions[] = {
+ 		.matrix_in = ESP_FUNC_NONE,
+ 		.matrix_out = SPI2_D_PAD_OUT_IDX,
+ 	},
++	[ESP_FUNC_S31_SPI3_SCK_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = SPI3_CK_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_SPI3_IO0_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = SPI3_D_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_SPI3_IO1_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = SPI3_QO_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_SPI3_IO2_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = SPI3_WP_PAD_OUT_IDX,
++	},
++	[ESP_FUNC_S31_SPI3_IO3_ID] = {
++		.top_mux = GPIO_FUNC_GPIO,
++		.matrix_in = ESP_FUNC_NONE,
++		.matrix_out = SPI3_HOLD_PAD_OUT_IDX,
++	},
+ };
+ 
+ static int esp_s31_matrix_set_in(struct esp_pinctrl *epctl, u32 gpio, u32 signal)
+diff --git a/drivers/reset/reset-esp32s31.c b/drivers/reset/reset-esp32s31.c
+index fade45942cab58e90a81b703b4936ed96d61c15c..f78df973d2c05b42bb78af07246dcfe651c1d048 100644
+--- a/drivers/reset/reset-esp32s31.c
++++ b/drivers/reset/reset-esp32s31.c
+@@ -49,6 +49,7 @@
+  * 读改写时只动本资源的掩码，不覆盖选源、分频或其他门控。
+  */
+ #define ESP32S31_HP_CLKRST_GPSPI2_CTRL0	0x06c
++#define ESP32S31_HP_CLKRST_GPSPI3_CTRL0	0x070
+ #define ESP32S31_GPSPI2_RST_EN		BIT(2)
+ 
+ struct esp_s31_rst_desc {
+@@ -89,6 +90,10 @@ static const struct esp_s31_rst_desc esp_s31_rst_descs[ESP_S31_RST_NUM] = {
+ 		.reg = ESP32S31_HP_CLKRST_GPSPI2_CTRL0,
+ 		.mask = ESP32S31_GPSPI2_RST_EN,
+ 	},
++	[ESP_S31_RST_GPSPI3] = {
++		.reg = ESP32S31_HP_CLKRST_GPSPI3_CTRL0,
++		.mask = ESP32S31_GPSPI2_RST_EN,
++	},
+ };
+ 
+ struct esp_s31_reset {
+diff --git a/drivers/spi/spi-esp32s31.c b/drivers/spi/spi-esp32s31.c
+index 521c26852877c7c159e131e7723c342db0dc4e33..aa3d6e220ff69b69041f9394537ead5032358abe 100644
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -76,7 +76,8 @@
+  */
+ #define ESP32S31_SPI_CORE_RATE	20000000UL
+ #define ESP32S31_SPI_TEST_SPEED_HZ  1000000U
+-#define ESP32S31_SPI_CS_DIS_MASK    GENMASK(5, 0)
++#define ESP32S31_SPI2_CS_DIS_MASK   GENMASK(5, 0)
++#define ESP32S31_SPI3_CS_DIS_MASK   GENMASK(2, 0)
+ 
+ #define ESP32S31_SPI_CLOCK_REG         0x0c
+ #define ESP32S31_SPI_CLKCNT_L          GENMASK(5, 0)
+@@ -154,6 +155,7 @@ struct esp32s31_spi {
+ 	struct reset_control *rst;
+ 	/* 阶段三：硬件传输失败后停机，重新绑定或重启后再初始化。 */
+ 	bool faulted;
++	bool is_spi3;
+ };
+ 
+ static int esp32s31_spi_wait_idle(struct esp32s31_spi *es)
+@@ -253,7 +255,7 @@ static void esp32s31_spi_config_tx_phase(struct esp32s31_spi *es)
+ 	writel(val, es->base + ESP32S31_SPI_USER_REG);
+ }
+ 
+-static void esp32s31_spi_config_tx_format(struct esp32s31_spi *es)
++static void esp32s31_spi_config_tx_format(struct esp32s31_spi *es, bool quad)
+ {
+ 	u32 val;
+ 
+@@ -262,7 +264,7 @@ static void esp32s31_spi_config_tx_format(struct esp32s31_spi *es)
+ 	val &= ~ESP32S31_SPI_WR_BIT_ORDER;
+ 	writel(val, es->base + ESP32S31_SPI_CTRL_REG);
+ 
+-	/* 单线、非全双工，并允许从 W0 开始取发送数据。 */
++	/* 非全双工，从 W0 取数据，按传输段选择单线或四线。 */
+ 	val = readl(es->base + ESP32S31_SPI_USER_REG);
+ 	val &= ~(ESP32S31_SPI_DOUTDIN |
+ 		 ESP32S31_SPI_QPI_MODE |
+@@ -272,6 +274,8 @@ static void esp32s31_spi_config_tx_format(struct esp32s31_spi *es)
+ 		 ESP32S31_SPI_FWRITE_OCT |
+ 		 ESP32S31_SPI_SIO |
+ 		 ESP32S31_SPI_USR_MOSI_HIGHPART);
++	if (quad)
++		val |= ESP32S31_SPI_FWRITE_QUAD;
+ 	writel(val, es->base + ESP32S31_SPI_USER_REG);
+ }
+ 
+@@ -394,15 +398,15 @@ static void esp32s31_spi_config_gpio_cs(struct esp32s31_spi *es)
+ {
+ 	u32 val;
+ 
+-	/* 阶段三：禁用六路原生 CS，实际 GPIO CS 由 SPI 核心控制。 */
++	/* Disable the native chip selects; SPI core drives the GPIO CS. */
+ 	val = readl(es->base + ESP32S31_SPI_MISC_REG);
+-	val |= ESP32S31_SPI_CS_DIS_MASK;
++	val |= es->is_spi3 ? ESP32S31_SPI3_CS_DIS_MASK : ESP32S31_SPI2_CS_DIS_MASK;
+ 	writel(val, es->base + ESP32S31_SPI_MISC_REG);
+ }
+ 
+ static int esp32s31_spi_setup(struct spi_device *spi)
+ {
+-	if (spi->mode & ~SPI_NO_RX)
++	if (spi->mode & ~(SPI_NO_RX | SPI_TX_QUAD))
+ 		return -EINVAL;
+ 	if (spi->bits_per_word != 8 ||
+ 	    spi->max_speed_hz != ESP32S31_SPI_TEST_SPEED_HZ)
+@@ -427,7 +431,8 @@ static int esp32s31_spi_prepare_message(struct spi_controller *ctlr,
+ 		if (!transfer->len || !transfer->tx_buf || transfer->rx_buf ||
+ 		    transfer->bits_per_word != 8 ||
+ 		    transfer->speed_hz != ESP32S31_SPI_TEST_SPEED_HZ ||
+-		    transfer->tx_nbits != SPI_NBITS_SINGLE)
++		    (transfer->tx_nbits != SPI_NBITS_SINGLE &&
++		     transfer->tx_nbits != SPI_NBITS_QUAD))
+ 			return -EINVAL;
+ 	}
+ 
+@@ -448,7 +453,8 @@ static int esp32s31_spi_transfer_one(struct spi_controller *ctlr,
+ 	if (!remaining || !tx || transfer->rx_buf ||
+ 	    transfer->bits_per_word != 8 ||
+ 	    transfer->speed_hz != ESP32S31_SPI_TEST_SPEED_HZ ||
+-	    transfer->tx_nbits != SPI_NBITS_SINGLE)
++	    (transfer->tx_nbits != SPI_NBITS_SINGLE &&
++	     transfer->tx_nbits != SPI_NBITS_QUAD))
+ 		return -EINVAL;
+ 
+ 	ret = esp32s31_spi_wait_idle(es);
+@@ -459,7 +465,7 @@ static int esp32s31_spi_transfer_one(struct spi_controller *ctlr,
+ 	esp32s31_spi_set_mode0(es);
+ 	esp32s31_spi_set_clock_1mhz(es);
+ 	esp32s31_spi_config_tx_phase(es);
+-	esp32s31_spi_config_tx_format(es);
++	esp32s31_spi_config_tx_format(es, transfer->tx_nbits == SPI_NBITS_QUAD);
+ 	esp32s31_spi_config_gpio_cs(es);
+ 	/* SPI 核心在整个回调期间保持 GPIO 片选有效。 */
+ 	while (remaining) {
+@@ -527,6 +533,7 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 	 * 阶段一：让稍后只拿到 es 的清理函数也能输出所属设备的日志。
+ 	 */
+ 	es->dev = dev;
++	es->is_spi3 = of_device_is_compatible(dev->of_node, "esp,esp32s31-spi3");
+ 
+ 	/*
+ 	 * 阶段一：取设备树 reg 的第一段 MMIO 资源，申请区域并建立映射。
+@@ -632,7 +639,7 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 	esp32s31_spi_set_mode0(es);
+ 	esp32s31_spi_set_clock_1mhz(es);
+ 	esp32s31_spi_config_tx_phase(es);
+-	esp32s31_spi_config_tx_format(es);
++	esp32s31_spi_config_tx_format(es, false);
+ 	esp32s31_spi_config_gpio_cs(es);
+ 
+ 	ret = esp32s31_spi_apply_config(es);
+@@ -651,7 +658,7 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 	ctlr->dev.of_node = dev->of_node;
+ 	ctlr->bus_num = -1;
+ 	ctlr->num_chipselect = 1;
+-	ctlr->mode_bits = 0;
++	ctlr->mode_bits = es->is_spi3 ? SPI_TX_QUAD : 0;
+ 	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
+ 	ctlr->min_speed_hz = ESP32S31_SPI_TEST_SPEED_HZ;
+ 	ctlr->max_speed_hz = ESP32S31_SPI_TEST_SPEED_HZ;
+@@ -700,6 +707,7 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
+ 
+ static const struct of_device_id esp32s31_spi_of_match[] = {
+ 	{ .compatible = "esp,esp32s31-spi2", },
++	{ .compatible = "esp,esp32s31-spi3", },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(of, esp32s31_spi_of_match);
+diff --git a/include/dt-bindings/clock/esp32s31.h b/include/dt-bindings/clock/esp32s31.h
+index ba868cac89969dc69146c3e727cb18f3e94ddc79..e2c1e54e5ff874a8849f591a5f4dcf9ced82fffd 100644
+--- a/include/dt-bindings/clock/esp32s31.h
++++ b/include/dt-bindings/clock/esp32s31.h
+@@ -47,7 +47,9 @@
+  * 阶段一：编号为 0～12，共 13 项；用于分配并遍历 provider 的描述表。
+  * 只增加编号、不同步总数和描述表，会造成资源无法正确注册。
+  */
+-#define ESP_S31_CLK_NUM		13
++#define ESP_S31_CLK_GPSPI3_BUS  13
++#define ESP_S31_CLK_GPSPI3_CORE 14
++#define ESP_S31_CLK_NUM		15
+ 
+ 
+ 
+diff --git a/include/dt-bindings/pinctrl/esp32s31-iomux.h b/include/dt-bindings/pinctrl/esp32s31-iomux.h
+index f947f63da6b4658aa157f4e4f302c796e903c6f7..0960f943391c9589f694c9142b60ce03fc59ba70 100644
+--- a/include/dt-bindings/pinctrl/esp32s31-iomux.h
++++ b/include/dt-bindings/pinctrl/esp32s31-iomux.h
+@@ -561,5 +561,10 @@
+ 
+ #define ESP_FUNC_S31_SPI2_SCK_ID       7
+ #define ESP_FUNC_S31_SPI2_MOSI_ID      8
++#define ESP_FUNC_S31_SPI3_SCK_ID			9
++#define ESP_FUNC_S31_SPI3_IO0_ID			10
++#define ESP_FUNC_S31_SPI3_IO1_ID			11
++#define ESP_FUNC_S31_SPI3_IO2_ID			12
++#define ESP_FUNC_S31_SPI3_IO3_ID			13
+ 
+ #endif /* ESP32S31_IOMUX_H */
+diff --git a/include/dt-bindings/reset/esp32s31.h b/include/dt-bindings/reset/esp32s31.h
+index 924db899bb50fa6205d2d3f780c542fea275d0a9..776032d41811ebceb593a4297cf93845003d7883 100644
+--- a/include/dt-bindings/reset/esp32s31.h
++++ b/include/dt-bindings/reset/esp32s31.h
+@@ -31,6 +31,7 @@
+ /*
+  * 阶段一：原有 0～4 加上 GPSPI2 的 5，共 6 条复位资源。
+  */
+-#define ESP_S31_RST_NUM		6
++#define ESP_S31_RST_GPSPI3	6
++#define ESP_S31_RST_NUM		7
+ 
+ #endif /* ESP32S31_RESET_H */

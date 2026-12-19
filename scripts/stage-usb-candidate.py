@@ -8,12 +8,13 @@ candidate flashes happily and passes verification.
 Run after scripts/build-mosaico-usb.sh, before any flash helper.
 """
 
+import argparse
 import hashlib
 import json
 import pathlib
 import shutil
 
-root = pathlib.Path('/userdata/esp32s31')
+root = pathlib.Path(__file__).resolve().parents[1]
 images = root / 'output-mosaico/images'
 flash = images / 's31_full_flash.bin'
 
@@ -26,7 +27,15 @@ slots = {
     'rootfs.cramfs': 0xC00000,
 }
 # What flash-usb-update.py writes incrementally instead of the whole image.
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--with-rootfs', action='store_true',
+                    help='include the cramfs slot in the incremental flash plan')
+args = parser.parse_args()
+if not __debug__:
+    raise SystemExit("Run without -O so all staging checks remain active")
 parts = ['esp32s31-mosaico-v1.2-usb.dtb', 'xipImage']
+if args.with_rootfs:
+    parts.append('rootfs.cramfs')
 
 assert (root / 'logs/build-usb.status').read_text().strip() == 'complete', \
     'build-usb.status is not complete; refusing to stage a partial build'
@@ -57,7 +66,7 @@ manifest['s31_full_flash.bin'] = {
 
 candidate = root / ('checks/usb-candidate-' + full_sha256[:12])
 assert not candidate.exists(), 'candidate %s already exists' % candidate
-candidate.mkdir(parents=True)
+candidate.mkdir(mode=0o700, parents=True)
 for name in list(slots) + ['s31_full_flash.bin']:
     shutil.copy2(images / name, candidate / name)
 (candidate / 'usb-image-manifest.json').write_text(

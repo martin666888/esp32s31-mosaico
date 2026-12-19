@@ -10,7 +10,7 @@ Subject: [PATCH] spi: esp32s31: add GPSPI2 device tree and MMIO mapping
  3 files changed, 29 insertions(+)
 
 diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
-index 60586d40f..395db752a 100644
+index 08e196796..a0a3797b1 100644
 --- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
 +++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
 @@ -15,3 +15,6 @@ &usb {

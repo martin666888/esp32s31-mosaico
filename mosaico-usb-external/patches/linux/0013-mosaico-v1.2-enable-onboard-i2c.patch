@@ -1,0 +1,34 @@
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+index 314f464b93b448330c3ed5b511b906010edd351c..b43a597b3945cfff8a4ebe3102514f491e7c207b 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -4,6 +4,7 @@
+ / {
+     model = "Espressif ESP-Mosaico V1.2 (USB NCM SSH)";
+     aliases {
++        i2c0 = &i2c0;
+         spi2 = &spi2;
+         spi3 = &spi3;
+     };
+@@ -13,7 +14,6 @@ chosen {
+     };
+ };
+ &emac { status = "disabled"; };
+-&i2c0 { status = "disabled"; };
+ &usb {
+     status = "okay";
+     dr_mode = "peripheral";
+@@ -72,3 +72,13 @@ display@0 {
+         spi-tx-bus-width = <4>;
+     };
+ };
++
++/* V1.2 internal I2C connects the touch controller and audio codec. */
++&i2c0_pins {
++    pinmux = <ESP_PINMUX(56, ESP_FUNC_S31_I2C0_SDA_ID)>,
++             <ESP_PINMUX(3, ESP_FUNC_S31_I2C0_SCL_ID)>;
++};
++
++&i2c0 {
++    status = "okay";
++};

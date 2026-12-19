@@ -1,0 +1,13 @@
+diff --git a/drivers/spi/spi-esp32s31.c b/drivers/spi/spi-esp32s31.c
+index aa3d6e220ff69b69041f9394537ead5032358abe..dcc8716517a1b71dfd6ca98ad2910ae302a88550 100644
+--- a/drivers/spi/spi-esp32s31.c
++++ b/drivers/spi/spi-esp32s31.c
+@@ -406,7 +406,7 @@ static void esp32s31_spi_config_gpio_cs(struct esp32s31_spi *es)
+ 
+ static int esp32s31_spi_setup(struct spi_device *spi)
+ {
+-	if (spi->mode & ~(SPI_NO_RX | SPI_TX_QUAD))
++	if (spi->mode & ~(SPI_NO_RX | spi->controller->mode_bits))
+ 		return -EINVAL;
+ 	if (spi->bits_per_word != 8 ||
+ 	    spi->max_speed_hz != ESP32S31_SPI_TEST_SPEED_HZ)

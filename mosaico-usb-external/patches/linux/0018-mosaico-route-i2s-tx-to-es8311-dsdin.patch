@@ -1,0 +1,20 @@
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+index 0448fc405f6e9a12045ddf3df0535b55138fb05a..6d4cb23ff6621ce70153e3fc0b0968c7f747c953 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -83,13 +83,13 @@ &i2c0 {
+     status = "okay";
+ };
+ 
+-/* ESP-Mosaico V1.2 board guide uses GPIO40 for DAC data output. */
++/* CoreBoard V1.2 schematic: GPIO52 drives ES8311 DSDIN (pin 9). */
+ &espfunc {
+     i2s0_tx_pins: i2s0-tx-pins {
+         pinmux = <ESP_PINMUX(54, ESP_FUNC_S31_I2S0_MCLK_ID)>,
+                  <ESP_PINMUX(37, ESP_FUNC_S31_I2S0_BCK_ID)>,
+                  <ESP_PINMUX(49, ESP_FUNC_S31_I2S0_WS_ID)>,
+-                 <ESP_PINMUX(40, ESP_FUNC_S31_I2S0_DOUT_ID)>;
++                 <ESP_PINMUX(52, ESP_FUNC_S31_I2S0_DOUT_ID)>;
+         bias-disable;
+         drive-push-pull;
+         drive-strength = <5>;

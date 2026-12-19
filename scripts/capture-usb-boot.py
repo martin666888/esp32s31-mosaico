@@ -1,15 +1,18 @@
-import pathlib
 import re
 import time
 
+from device_options import ROOT, uart_port
+
+selected_port = uart_port()
 import serial
 
-root = pathlib.Path('/userdata/esp32s31')
+root = ROOT
+(root / "logs").mkdir(exist_ok=True)
 log = root / 'logs/usb-linux-boot.bin'
 port = serial.Serial(port=None, baudrate=115200, timeout=0.2, exclusive=True)
 port.dtr = False
 port.rts = False
-port.port = '/dev/serial/by-id/usb-1a86_USB_Single_Serial_5CE6060430-if00'
+port.port = selected_port
 probe = b"printf '\\n__USB_BOOT_PROBE__\\n'; uname -a; cat /proc/cmdline; ifconfig -a; ls /sys/class/udc; cat /sys/class/udc/*/state; ps; head -n 6 /proc/meminfo; printf '__USB_BOOT_DONE__\\n'\n"
 data = bytearray()
 sent = False

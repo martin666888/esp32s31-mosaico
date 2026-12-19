@@ -1,0 +1,73 @@
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+index 6d4cb23ff6621ce70153e3fc0b0968c7f747c953..e96eddafe130e0db29043080858fc85ca1fb70db 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31-mosaico-v1.2-usb.dts
+@@ -5,6 +5,7 @@ / {
+     model = "Espressif ESP-Mosaico V1.2 (USB NCM SSH)";
+     aliases {
+         i2c0 = &i2c0;
++        i2c1 = &i2c1;
+         spi2 = &spi2;
+         spi3 = &spi3;
+     };
+@@ -44,8 +45,9 @@ spi3_lcd_pins: spi3-lcd-pins {
+     };
+ };
+ 
++/* H2 is reserved for the camera; its DVP signals use GPIO15/16/17. */
+ &spi2 {
+-    status = "okay";
++    status = "disabled";
+     pinctrl-names = "default";
+     pinctrl-0 = <&spi2_test_pins>;
+     cs-gpios = <&gpio 17 GPIO_ACTIVE_LOW>;
+@@ -104,3 +106,21 @@ &i2s0 {
+     esp,codec-bus = <&i2c0>;
+     amp-gpios = <&gpio 45 GPIO_ACTIVE_HIGH>;
+ };
++
++/* External SCCB bus for the H2 camera and expansion EEPROM. */
++&espfunc {
++    h2_i2c1_pins: h2-i2c1-pins {
++        pinmux = <ESP_PINMUX(0, ESP_FUNC_S31_I2C1_SDA_ID)>,
++                 <ESP_PINMUX(1, ESP_FUNC_S31_I2C1_SCL_ID)>;
++        input-enable;
++        bias-pull-up;
++        drive-strength = <5>;
++        drive-open-drain;
++    };
++};
++
++&i2c1 {
++    status = "okay";
++    pinctrl-names = "default";
++    pinctrl-0 = <&h2_i2c1_pins>;
++};
+diff --git a/arch/riscv/boot/dts/espressif/esp32s31.dts b/arch/riscv/boot/dts/espressif/esp32s31.dts
+index be827debb140d7192341130de18c5fabf540c7eb..6035d45d6546e5d3f006fcb78d1619a96b5b63e4 100644
+--- a/arch/riscv/boot/dts/espressif/esp32s31.dts
++++ b/arch/riscv/boot/dts/espressif/esp32s31.dts
+@@ -283,6 +283,23 @@ i2c0: i2c@20385000 {
+ 			clock-frequency = <100000>;
+ 		};
+ 
++		i2c1: i2c@20386000 {
++			compatible = "esp,esp32s31-i2c";
++			reg = <0x20386000 0x1000>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			interrupt-parent = <&intmtx>;
++			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&clk ESP_S31_CLK_I2C1_APB>,
++				 <&clk ESP_S31_CLK_I2C1>;
++			clock-names = "apb", "core";
++			assigned-clocks = <&clk ESP_S31_CLK_I2C1>;
++			assigned-clock-parents = <&xtal_clk>;
++			resets = <&rst ESP_S31_RST_I2C1>;
++			clock-frequency = <100000>;
++			status = "disabled";
++		};
++
+ 		/*
+ 		 * 阶段一：把 GPSPI2 设备与新增的时钟/复位 provider 资源关联起来。
+ 		 * reg 仍描述 SPI 自身窗口；时钟/复位控制寄存器位于另一个 syscon，
