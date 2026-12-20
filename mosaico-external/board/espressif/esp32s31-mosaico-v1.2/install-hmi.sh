@@ -5,6 +5,17 @@ target=$1
 board=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project=$(CDPATH= cd -- "$board/../../../.." && pwd)
 cc="$HOST_DIR/bin/riscv64-esp-linux-musl-gcc"
+# Dropbear reads /root/.ssh/authorized_keys. Only /run is writable.
+# Reject any legacy identity copied into the target by a stale overlay.
+if [ -e "$target/etc/ssh/mosaico-host-ed25519" ] || [ -d "$target/root/.ssh" ]; then
+    echo "Legacy SSH files in build target. Use a clean output directory." >&2
+    exit 1
+fi
+mkdir -p "$target/root"
+ln -sfn /run/mosaico-ssh "$target/root/.ssh"
+# Start Dropbear only through mosaico-ssh, even if rcS is run manually.
+rm -f "$target/etc/init.d/S50dropbear"
+
 cd "$project/apps"
 
 build() {

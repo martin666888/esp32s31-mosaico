@@ -1,5 +1,7 @@
 # ESP-Mosaico V1.2 实板验证
 
+> 以下是各阶段参考镜像的实板记录。v0.2.0 默认关闭 SSH，使用方式见[串口授权](../USB-SSH-STATUS.md)。
+
 [项目首页](../README.md) · [构建与复现范围](BUILD.md)
 
 Linux 运行在 ESP32-S31 上，RK3588 是交叉编译和测试主机。下列测试使用同一块 ESP-Mosaico V1.2，分别对应触摸首页固件、USB 对照固件和显示测试固件。

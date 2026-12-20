@@ -1,5 +1,7 @@
 # 触摸相机版源码核验
 
+> 以下结果来自移除预置 SSH 密钥之前的历史构建。当前固件的 SSH 密钥在首次启用服务时生成，详见[临时 SSH 说明](../USB-SSH-STATUS.md)。
+
 [项目首页](../README.md) · [构建指南](BUILD.md) · [离线构建](OFFLINE.md) · [实板记录](HARDWARE.md)
 
 ## 可配置 USB 身份版

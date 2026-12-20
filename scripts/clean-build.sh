@@ -24,7 +24,7 @@ if [[ $(uname -m) != aarch64 || $(python3 -c 'import sys;print(sys.version_info[
     echo "This offline tool set targets Linux AArch64 with Python 3.12." >&2
     exit 2
 fi
-for tool in fdtget fdtput bwrap gcc g++ make patch rsync ssh-keygen python3 tar; do
+for tool in fdtget fdtput bwrap gcc g++ make patch rsync python3 tar; do
     command -v "$tool" >/dev/null
 done
 
@@ -45,7 +45,7 @@ if [[ ${3:-} == --ram-build ]]; then
 fi
 
 mkdir -m 700 "$work"
-mkdir "$work/home" "$work/tmp" "$work/logs" "$work/keys"
+mkdir "$work/home" "$work/tmp" "$work/logs"
 trap 'rc=$?; echo "$rc" > "$work/logs/exit"; date -Is > "$work/logs/end"' EXIT
 date -Is > "$work/logs/start"
 dst="$work/project"
@@ -56,7 +56,9 @@ umask 022
 cd "$root"
 tar --exclude='*/rootfs_overlay/etc/ssh' --exclude='*/rootfs_overlay/root/.ssh' \
     --exclude='*.key' --exclude='*.pem' --exclude='*.o' --exclude='__pycache__' \
-    -cf - apps mosaico-external scripts/build-mosaico-usb.sh \
+    -cf - apps/*.h apps/character.rgb565 \
+    apps/mosaico-{boot-splash,camera-probe,character,panel-test,play,touch-test}.c \
+    mosaico-external scripts/build-mosaico-usb.sh \
     scripts/verify-home.sh scripts/clean-stage.sh docs/home-apps.sha256 \
     docs/private-reference.sha256 python-packages.lock.txt |
     tar -xf - -C "$dst"
@@ -65,14 +67,7 @@ tar -xf "$dst/buildroot-source.tar" -C "$dst/sources/buildroot" --no-same-owner
 chmod +x "$dst/mosaico-external/board/espressif/esp32s31-mosaico-v1.2/install-hmi.sh"
 chmod +x "$dst/mosaico-external/board/espressif/esp32s31/"{rootfs-cramfs.sh,post-image.sh,rootfs_overlay/etc/init.d/mosaico-usb}
 
-# The test client key stays outside the build environment and target filesystem.
-umask 077
-ssh-keygen -q -t ed25519 -N '' -C 'offline-test' -f "$work/keys/client"
-overlay="$dst/mosaico-external/board/espressif/esp32s31/rootfs_overlay"
-install -D -m 0600 "$work/keys/client.pub" "$overlay/root/.ssh/authorized_keys"
-mkdir -p "$overlay/etc/ssh"
-ssh-keygen -q -t ed25519 -N '' -C 'offline-host' -f "$work/keys/host"
-install -m 0600 "$work/keys/host" "$overlay/etc/ssh/mosaico-host-ed25519"
+chmod +x "$dst/mosaico-external/board/espressif/esp32s31/rootfs_overlay/usr/bin/mosaico-ssh"
 
 # Only this fresh project is visible at the BSP's fixed path.
 echo "Log: $work/logs/build.log"
@@ -92,5 +87,5 @@ bwrap --unshare-net --unshare-ipc --unshare-pid --unshare-uts \
         tail -n 20 "$work/logs/build.log" >&2
         exit 1
     }
-echo "Private image: $dst/output-mosaico/images/s31_full_flash.bin"
+echo "Firmware: $dst/output-mosaico/images/s31_full_flash.bin"
 cat "$work/logs/images.sha256"

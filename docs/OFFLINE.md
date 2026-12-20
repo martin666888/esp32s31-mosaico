@@ -6,7 +6,7 @@
 
 ## 使用方法
 
-已验证的主机环境为 Ubuntu 24.04.5 ARM64、Python 3.12、Bubblewrap 0.9。需要可运行 `bwrap` 的普通用户环境、`python3-venv`、`ssh-keygen`、`rsync`、`device-tree-compiler`（`fdtget`、`fdtput`）和 Buildroot 主机编译依赖。当前的工具链和 Python 依赖清单限定了主机架构和 Python 版本。
+已验证的主机环境为 Ubuntu 24.04.5 ARM64、Python 3.12、Bubblewrap 0.9。需要可运行 `bwrap` 的普通用户环境、`python3-venv`、`rsync`、`device-tree-compiler`（`fdtget`、`fdtput`）和 Buildroot 主机编译依赖。当前的工具链和 Python 依赖清单限定了主机架构和 Python 版本。
 
 USB 编号默认自动生成。需要固定编号时，在构建前设置 [MOSAICO_USB_ID](DEVICE.md)。
 
@@ -43,11 +43,11 @@ git -C /path/to/buildroot archive --format=tar \
     aa2d7ca53f704af901f6c33c13e4bb1591886700 > "$cache/buildroot-source.tar"
 ```
 
-源码包不分发上述依赖。当前清单共 91 个路径，按摘要去重后共 87 个文件。检查器会逐项列出缺失文件，并拒绝摘要不符的文件。
+仓库不包含依赖归档。发行版配套源码包提供部分依赖，仍需补齐主机工具等其余文件。当前清单共 91 个路径，按摘要去重后共 87 个文件。检查器会逐项列出缺失文件，并拒绝摘要不符的文件。
 
 ## 构建过程
 
-1. 只复制核验过的输入和板级源码，在新目录中创建独立的客户端和设备身份。
+1. 将已核验的依赖和板级源码复制到新目录，排除旧版的密钥和授权目录。构建期间不生成 SSH 密钥。
 2. 用 Bubblewrap 将新工作区映射为 `/userdata/esp32s31`，使原有 Buildroot 配置中的绝对路径指向新目录。构建进程使用独立网络命名空间、空的用户目录和新的 Python 环境。
 3. 先离线安装固定版本的 setuptools、wheel 和 packaging，再安装 esptool 及其余依赖。使用乐鑫发布的交叉工具链归档，不调用旧工作区的工具链。
 4. 生成 USB 版配置，由 Buildroot 编译启动程序、内核和用户空间，调用板级脚本安装界面，最终生成完整的 NOR 镜像。
@@ -62,7 +62,7 @@ git -C /path/to/buildroot archive --format=tar \
 | `logs/linux.config`、`logs/linux-patches.txt` | 最终内核配置和实际应用的补丁 |
 | `logs/mosaico-usb-id.txt` | 本轮 USB 设备编号，重新构建时可指定同一编号 |
 | `logs/images.sha256` | 本次构建输出的 SHA-256 |
-| `project/output-mosaico/images/s31_full_flash.bin` | 含设备身份的完整镜像，仅供本机使用 |
-| `keys/` | 本轮单独生成的测试身份，需妥善保管 |
+| `project/output-mosaico/images/s31_full_flash.bin` | 从 NOR 地址 `0x0` 写入的完整镜像 |
+
 
 在宿主机查看文件时使用 `"$work/project"`，不要将日志中的沙箱路径当作宿主机上的工程目录。烧录脚本需要本地候选计划和独立端口，详见[设备参数](DEVICE.md)。不要上传整个工作目录、SSH 密钥或含密钥的镜像。

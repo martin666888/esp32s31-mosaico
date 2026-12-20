@@ -1,0 +1,108 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Authorize one client for the current boot. The root filesystem is read-only.
+set -eu
+umask 077
+dir=/run/mosaico-ssh
+key=$dir/host_key
+auth=$dir/authorized_keys
+pidfile=$dir/dropbear.pid
+address=192.168.7.2
+server=/usr/sbin/dropbear
+
+fail() {
+    echo "$*" >&2
+    exit 1
+}
+
+running() {
+    [ -s "$pidfile" ] || return 1
+    read -r pid < "$pidfile" || return 1
+    case "$pid" in
+        ''|*[!0-9]*|0|1) return 1 ;;
+    esac
+    [ "$(readlink "/proc/$pid/exe")" = "$server" ] || return 1
+    kill -0 "$pid" 2>/dev/null
+}
+
+show_status() {
+    if running; then
+        echo "SSH enabled: root@$address"
+        dropbearkey -y -f "$key" | grep '^Fingerprint:'
+    else
+        echo "SSH disabled"
+    fi
+}
+
+enable() {
+    if running; then
+        show_status
+        return
+    fi
+    if ! ifconfig usb0 2>/dev/null | grep -Fq "$address "; then
+        fail "USB network unavailable. Check the USB-C data cable."
+    fi
+    [ -d /run ] && grep -q ' /run tmpfs ' /proc/mounts || fail "/run is not tmpfs"
+    [ "$(readlink /root/.ssh)" = "$dir" ] || fail "Missing /root/.ssh link"
+    mkdir -p "$dir"
+    chmod 700 "$dir"
+    rm -f "$pidfile" "$auth" "$auth.new"
+
+    echo "Paste one OpenSSH Ed25519 public key (.pub), then press Enter:"
+    read -r kind blob comment || fail "No public key received"
+    blob=${blob%"$(printf '\r')"}
+    [ "$kind" = "ssh-ed25519" ] || fail "Expected an ssh-ed25519 public key"
+    # Ed25519 public key wire format is 51 bytes, encoded as 68 Base64 characters.
+    [ "${#blob}" -eq 68 ] || fail "Incomplete or invalid Ed25519 public key"
+    case "$blob" in
+        *[!A-Za-z0-9+/]*) fail "Invalid Base64 in public key" ;;
+        AAAAC3NzaC1lZDI1NTE5AAAAI[A-P]*) ;;
+        *) fail "Invalid Ed25519 public key header" ;;
+    esac
+
+    # Keep the same host fingerprint when re-enabling during a single boot.
+    if [ ! -s "$key" ]; then
+        rm -f "$key.new"
+        dropbearkey -t ed25519 -f "$key.new" >/dev/null
+        mv "$key.new" "$key"
+    fi
+    chmod 600 "$key"
+    printf '%s %s\n' "$kind" "$blob" > "$auth.new"
+    mv "$auth.new" "$auth"
+    if ! "$server" -s -r "$key" -p "$address:22" -P "$pidfile"; then
+        rm -f "$auth"
+        fail "Cannot start Dropbear"
+    fi
+    count=0
+    while ! running; do
+        if [ "$count" -ge 5 ]; then
+            rm -f "$auth"
+            fail "Dropbear did not report a running listener"
+        fi
+        sleep 1
+        count=$((count + 1))
+    done
+    show_status
+}
+
+disable() {
+    rm -f "$auth" "$auth.new"
+    if running; then
+        kill "$pid"
+        count=0
+        while running; do
+            [ "$count" -lt 5 ] || fail "Dropbear is still running"
+            sleep 1
+            count=$((count + 1))
+        done
+    fi
+    rm -f "$pidfile"
+    echo "SSH disabled. Close any existing sessions with exit."
+}
+
+case "${1:-}" in
+    enable) enable ;;
+    disable) disable ;;
+    status) show_status ;;
+    *) fail "Usage: mosaico-ssh {enable|disable|status}" ;;
+esac

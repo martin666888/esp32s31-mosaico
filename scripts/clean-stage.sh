@@ -37,6 +37,24 @@ verify_dir=$(mktemp -d /tmp/verify-XXXXXXXX)
 # Match Buildroot fs/common.mk. UID 0 exists only inside the fake root.
 FAKEROOTDONTTRYCHOWN=1 fakeroot -- cramfsck -x "$verify_dir/fs" "$images/rootfs.cramfs"
 bash scripts/verify-home.sh "$verify_dir/fs"
+
+# The board creates its keys only on demand, never inside the flash image.
+fs="$verify_dir/fs"
+test -x "$fs/usr/bin/mosaico-ssh"
+test -x "$fs/usr/bin/dropbearkey"
+test -x "$fs/usr/sbin/dropbear"
+test "$(readlink "$fs/root/.ssh")" = /run/mosaico-ssh
+test ! -e "$fs/etc/init.d/S50dropbear"
+test ! -e "$fs/run/mosaico-ssh"
+if find "$fs" -type f \( -name authorized_keys -o -name '*host_key*' -o -name '*ed25519*' \) -print -quit | grep -q .; then
+    echo "Unexpected SSH identity in rootfs" >&2
+    exit 1
+fi
+if grep -IrlE -- '-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----' "$fs"; then
+    echo "Unexpected private key in rootfs" >&2
+    exit 1
+fi
+echo "Temporary SSH configuration verified"
 grep -qxF '::once:/usr/bin/mosaico-hmi' "$verify_dir/fs/etc/inittab"
 .venv/bin/python - <<'PY'
 from pathlib import Path
