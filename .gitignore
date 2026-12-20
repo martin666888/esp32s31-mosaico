@@ -2,9 +2,8 @@
 /*
 !/.gitignore
 !/.gitattributes
-!/AGENTS.md
 !/README.md
-!/USB-SSH-STATUS.md
+!/LICENSE
 !/sources.lock.json
 !/archives.lock.json
 !/domestic-downloads.lock.json
@@ -13,7 +12,6 @@
 !/scripts/
 !/official-patches/
 !/mosaico-external/
-!/mosaico-usb-external/
 
 # Device identities stay on this machine, even inside an allowed source tree.
 **/rootfs_overlay/etc/ssh/

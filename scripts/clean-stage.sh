@@ -1,0 +1,59 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Internal entry point, launched inside the clean-build mount namespace only.
+set -euo pipefail
+umask 022
+test -d /audit
+test ! -e output-mosaico/.config
+test ! -e output-mosaico/host
+test ! -e output-mosaico/target
+test ! -e output-mosaico/images
+test -z "$(find output-mosaico/build -mindepth 1 ! -type d -print -quit)"
+test ! -e .venv
+test ! -e private
+
+python3 -m venv .venv
+pip=(.venv/bin/python -m pip install --no-index --no-cache-dir --find-links=python)
+"${pip[@]}" setuptools==84.0.0 wheel==0.48.0 packaging==26.3
+"${pip[@]}" --no-build-isolation -r python-packages.lock.txt
+.venv/bin/python -m pip check
+.venv/bin/esptool version
+
+make -C sources/buildroot BR2_EXTERNAL="$PWD/mosaico-external" \
+    O="$PWD/output-mosaico" espressif_esp32s31_mosaico_v1_2_uart_defconfig
+make -C sources/buildroot O="$PWD/output-mosaico" BR2_JLEVEL=6
+kernel=output-mosaico/build/linux-custom
+cp "$kernel/.applied_patches_list" /audit/linux-patches.txt
+cp "$kernel/.config" /audit/linux.config
+grep -qx 'CONFIG_XIP_KERNEL=y' /audit/linux.config
+grep -qx '# CONFIG_USB is not set' /audit/linux.config
+grep -qx '# BR2_PACKAGE_DROPBEAR is not set' output-mosaico/.config
+images=output-mosaico/images
+.venv/bin/python - <<'PY'
+from pathlib import Path
+images = Path("output-mosaico/images")
+image = (images / "s31_full_flash.bin").read_bytes()
+slots = [
+    (0x2000, "spl_app.bin"),
+    (0x100000, "u-boot.itb"),
+    (0x300000, "esp32s31-mosaico-v1.2.dtb"),
+    (0x500000, "xipImage"),
+    (0xc00000, "rootfs.cramfs"),
+]
+limit = 16 * 1024 * 1024
+if len(image) > limit:
+    raise SystemExit("Image exceeds NOR capacity")
+for start, name in reversed(slots):
+    part = (images / name).read_bytes()
+    end = start + len(part)
+    if not part or end > limit or image[start:end] != part:
+        raise SystemExit(f"Invalid image component: {name}")
+    limit = start
+app = (images / "fw_dynamic.bin").read_bytes()
+if not app or app not in (images / "u-boot.itb").read_bytes():
+    raise SystemExit("OpenSBI payload not present in U-Boot FIT")
+print("Image layout and OpenSBI payload verified")
+PY
+cd "$images"
+sha256sum spl_app.bin fw_dynamic.bin u-boot.itb esp32s31-mosaico-v1.2.dtb \
+    xipImage rootfs.cramfs s31_full_flash.bin > /audit/images.sha256

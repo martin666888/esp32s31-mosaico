@@ -7,11 +7,6 @@
     chosen {
         stdout-path = "serial0:115200n8";
     };
-
-    panel {
-        power-gpios = <&gpio 60 GPIO_ACTIVE_LOW>;
-        reset-gpios = <&gpio 44 GPIO_ACTIVE_LOW>;
-    };
 };
 
 &emac {
