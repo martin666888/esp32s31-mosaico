@@ -31,7 +31,7 @@
 - **查看应用**　[启动画面](apps/mosaico-boot-splash.c) · [触摸首页](apps/mosaico-character.c) · [底栏](apps/mosaico-dock.h) · [相机预览](apps/mosaico-camera-probe.c)
 - **已有 USB 版固件**　按 [连接说明](USB-SSH-STATUS.md) 配置自己的密钥。正常启动后，开发板地址为 `192.168.7.2`，主机通过 DHCP 获取 `192.168.7.1`。
 - **准备构建**　在 ARM64 主机上按[离线构建指南](docs/OFFLINE.md)核验归档并生成镜像。手动配置步骤见[构建指南](docs/BUILD.md)。
-- **查看板级适配**　从 [USB 版 defconfig](mosaico-usb-external/configs/espressif_esp32s31_mosaico_v1_2_usb_defconfig) 进入 [板级设备树和内核配置](mosaico-usb-external/board/espressif/esp32s31-mosaico-v1.2/)，再看 [按顺序应用的 Linux 补丁](mosaico-usb-external/patches/linux/)。
+- **查看板级适配**　从 [USB 版 defconfig](mosaico-external/configs/espressif_esp32s31_mosaico_v1_2_usb_defconfig) 进入 [板级设备树和内核配置](mosaico-external/board/espressif/esp32s31-mosaico-v1.2/)，再看 [按顺序应用的 Linux 补丁](mosaico-external/patches/linux/)。
 
 ## 后续计划
 

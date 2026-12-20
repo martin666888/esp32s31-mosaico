@@ -4,7 +4,7 @@
 
 ## 每块板使用独立的 USB 身份
 
-打包时，[脚本](../mosaico-usb-external/board/espressif/esp32s31/usb_identity.py) 将两端的 CDC-NCM 网卡地址和 USB 序列号写入输出目录的 DTB。开发主机需要安装 `device-tree-compiler`，提供 `fdtget` 和 `fdtput`。
+打包时，[脚本](../mosaico-external/board/espressif/esp32s31/usb_identity.py) 将两端的 CDC-NCM 网卡地址和 USB 序列号写入输出目录的 DTB。开发主机需要安装 `device-tree-compiler`，提供 `fdtget` 和 `fdtput`。
 
 默认首次打包自动生成 10 位十六进制编号，保存在 `images/mosaico-usb-id.txt`。同一输出目录再次打包会沿用该编号。离线构建还会在 `$work/logs/mosaico-usb-id.txt` 留一份记录。
 

@@ -15,7 +15,6 @@
 !/apps/
 !/official-patches/
 !/mosaico-external/
-!/mosaico-usb-external/
 
 # Device identities stay on this machine, even inside an allowed source tree.
 **/rootfs_overlay/etc/ssh/

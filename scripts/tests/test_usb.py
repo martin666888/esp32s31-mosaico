@@ -9,7 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
-BOARD = ROOT / "mosaico-usb-external/board/espressif/esp32s31"
+BOARD = ROOT / "mosaico-external/board/espressif/esp32s31"
 DTB = "esp32s31-mosaico-v1.2-usb.dtb"
 
 

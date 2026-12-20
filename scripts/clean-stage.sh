@@ -19,7 +19,7 @@ pip=(.venv/bin/python -m pip install --no-index --no-cache-dir --find-links=pyth
 .venv/bin/python -m pip check
 .venv/bin/esptool version
 
-make -C sources/buildroot BR2_EXTERNAL="$PWD/mosaico-usb-external" \
+make -C sources/buildroot BR2_EXTERNAL="$PWD/mosaico-external" \
     O="$PWD/output-mosaico" espressif_esp32s31_mosaico_v1_2_usb_defconfig
 bash scripts/build-mosaico-usb.sh
 kernel=output-mosaico/build/linux-custom

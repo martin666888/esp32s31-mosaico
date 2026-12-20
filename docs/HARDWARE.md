@@ -40,7 +40,7 @@ Linux 运行在 ESP32-S31 上，RK3588 是交叉编译和测试主机。下列�
 
 [提交给乐鑫的 RFC](https://github.com/espressif/linux/pull/5) 只涉及 B 组的枚举修复。RX 使用 256 字，EP0 TX 使用 64 字，七个独立 TX FIFO 依次使用 `128、128、64、64、64、64、64` 字，合计 896 字。两个 128 字的 FIFO 均可容纳一个 512 字节的高速 Bulk IN 数据包。
 
-本仓库早期的 [0003](../mosaico-usb-external/patches/linux/0003-esp-dwc2-device-fifo.patch) 和 [0004](../mosaico-usb-external/patches/linux/0004-esp-gadget-buffer-dma.patch) 在驱动中配置 FIFO 和 DMA。上游提案改用设备树属性，二者的实现位置不同。
+本仓库早期的 [0003](../mosaico-external/patches/linux/0003-esp-dwc2-device-fifo.patch) 和 [0004](../mosaico-external/patches/linux/0004-esp-gadget-buffer-dma.patch) 在驱动中配置 FIFO 和 DMA。上游提案改用设备树属性，二者的实现位置不同。
 
 ## 显示撕裂与传感器形变
 

@@ -3,7 +3,7 @@
 # Thin hook: image packaging lives in esp-linux-bsp.
 
 set -eu
-export BR2_LINUX_KERNEL_INTREE_DTS_NAME="espressif/esp32s31-mosaico-v1.2"
+export BR2_LINUX_KERNEL_INTREE_DTS_NAME="espressif/esp32s31-mosaico-v1.2-usb"
 
 IMAGES_DIR="$1"
 STORAGE_TYPE="${2:-nor}"
@@ -30,4 +30,6 @@ if [ ! -x "$ORCH" ]; then
     exit 1
 fi
 
+board_dir=$(cd "$(dirname "$0")" && pwd)
+python3 "$board_dir/usb_identity.py" "$IMAGES_DIR"
 exec "$ORCH" esp32s31 "$STORAGE_TYPE" "$IMAGES_DIR"

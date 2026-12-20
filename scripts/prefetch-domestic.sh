@@ -1,7 +1,8 @@
 set -euo pipefail
-cd /userdata/esp32s31
+cd "$(dirname "$0")/.."
+mkdir -p checks logs
 exec > >(tee logs/prefetch-domestic.log) 2>&1
-make -s -C sources/buildroot O=/userdata/esp32s31/output-mosaico show-info > checks/buildroot-packages.json
+make -s -C sources/buildroot O="$PWD/output-mosaico" show-info > checks/buildroot-packages.json
 python3 - <<'PY'
 import concurrent.futures
 import hashlib
@@ -12,7 +13,7 @@ import shutil
 import subprocess
 import urllib.parse
 
-root = pathlib.Path('/userdata/esp32s31')
+root = pathlib.Path.cwd()
 info = json.loads((root / 'checks/buildroot-packages.json').read_text())
 hashes = {}
 for tree in [root / 'sources/buildroot', root / 'mosaico-external']:

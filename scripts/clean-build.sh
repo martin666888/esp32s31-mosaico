@@ -56,19 +56,19 @@ umask 022
 cd "$root"
 tar --exclude='*/rootfs_overlay/etc/ssh' --exclude='*/rootfs_overlay/root/.ssh' \
     --exclude='*.key' --exclude='*.pem' --exclude='*.o' --exclude='__pycache__' \
-    -cf - apps mosaico-usb-external scripts/build-mosaico-usb.sh \
+    -cf - apps mosaico-external scripts/build-mosaico-usb.sh \
     scripts/verify-home.sh scripts/clean-stage.sh docs/home-apps.sha256 \
     docs/private-reference.sha256 python-packages.lock.txt |
     tar -xf - -C "$dst"
 mkdir -p "$dst/sources/buildroot" "$dst/output-mosaico/build" "$dst/logs"
 tar -xf "$dst/buildroot-source.tar" -C "$dst/sources/buildroot" --no-same-owner
-chmod +x "$dst/mosaico-usb-external/board/espressif/esp32s31-mosaico-v1.2/install-hmi.sh"
-chmod +x "$dst/mosaico-usb-external/board/espressif/esp32s31/"{rootfs-cramfs.sh,post-image.sh,rootfs_overlay/etc/init.d/mosaico-usb}
+chmod +x "$dst/mosaico-external/board/espressif/esp32s31-mosaico-v1.2/install-hmi.sh"
+chmod +x "$dst/mosaico-external/board/espressif/esp32s31/"{rootfs-cramfs.sh,post-image.sh,rootfs_overlay/etc/init.d/mosaico-usb}
 
 # The test client key stays outside the build environment and target filesystem.
 umask 077
 ssh-keygen -q -t ed25519 -N '' -C 'offline-test' -f "$work/keys/client"
-overlay="$dst/mosaico-usb-external/board/espressif/esp32s31/rootfs_overlay"
+overlay="$dst/mosaico-external/board/espressif/esp32s31/rootfs_overlay"
 install -D -m 0600 "$work/keys/client.pub" "$overlay/root/.ssh/authorized_keys"
 mkdir -p "$overlay/etc/ssh"
 ssh-keygen -q -t ed25519 -N '' -C 'offline-host' -f "$work/keys/host"

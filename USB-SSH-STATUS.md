@@ -55,7 +55,7 @@ Image SHA256: `3212a0c4e87a3ac50ff3e8c612841b243949c2d51cafcc4a866dbdd06b5f42df`
 
 Full image: 16,261,120 bytes including erased padding; 516,096 bytes remain at the end of NOR. SPI NAND is untouched.
 
-USB configuration: `/userdata/esp32s31/mosaico-usb-external/`. Build: `bash /userdata/esp32s31/scripts/build-mosaico-usb.sh`. Dependencies use cache and domestic mirrors. Original UART configuration remains at `/userdata/esp32s31/mosaico-external/`.
+USB configuration: `/userdata/esp32s31/mosaico-external/`. Build: `bash /userdata/esp32s31/scripts/build-mosaico-usb.sh`. Dependencies use cache and domestic mirrors. For the historical UART-only configuration, inspect `mosaico-external/` at commit `b44d2ed`. The current board still exposes UART0.
 
 Local evidence: `usb-image-manifest.json`, `usb-hardware-result.json`, `usb-rk-boot-20261019.txt`. Local firmware: `s31_usb_ssh_flash.bin`. The archive `mosaico-usb-config.tar.gz` excludes private host keys. Firmware contains this device's host private key and belongs with private backups.
 
